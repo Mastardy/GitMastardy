@@ -12,15 +12,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DANGER: Color32 = Color32::from_rgb(235, 120, 120);
 const LANE_W: f32 = 22.0;
 const NET_TIMEOUT: Duration = Duration::from_secs(300);
-const COLORS: [Color32; 8] = [Color32::from_rgb(0x3d, 0xdc, 0x97), Color32::from_rgb(0x6c, 0x8c, 0xff), Color32::from_rgb(0xe6, 0xb4, 0x50), Color32::from_rgb(0xff, 0x6b, 0x81),
-    Color32::from_rgb(0xb7, 0x8c, 0xff), Color32::from_rgb(0x4d, 0xd0, 0xe1), Color32::from_rgb(0xff, 0x9f, 0x43), Color32::from_rgb(0xa3, 0xbe, 0x8c)];
+const COLORS: [Color32; 8] = [Color32::from_rgb(0x1f, 0xc8, 0xe8), Color32::from_rgb(0x4a, 0x7d, 0xff), Color32::from_rgb(0xe8, 0x3e, 0xa6), Color32::from_rgb(0xe8, 0x4a, 0x4a),
+    Color32::from_rgb(0xff, 0x8a, 0x30), Color32::from_rgb(0xf2, 0xc8, 0x30), Color32::from_rgb(0x4c, 0xd0, 0x5a), Color32::from_rgb(0x9b, 0x6c, 0xf0)];
 
 // ---------- settings (persisted) ----------
 #[derive(Clone, PartialEq)]
 struct Settings { bg: Color32, panel: Color32, accent: Color32, text: Color32, add: Color32, del: Color32, row: f32, font: f32, zoom: f32 }
 impl Default for Settings {
-    fn default() -> Self { Settings { bg: Color32::from_rgb(0x1b, 0x1d, 0x23), panel: Color32::from_rgb(0x22, 0x25, 0x2d), accent: Color32::from_rgb(0x6c, 0x8c, 0xff),
-        text: Color32::from_rgb(0xd7, 0xda, 0xe0), add: Color32::from_rgb(0x3d, 0xdc, 0x97), del: Color32::from_rgb(0xff, 0x6b, 0x81), row: 28.0, font: 13.0, zoom: 1.0 } }
+    fn default() -> Self { Settings { bg: Color32::from_rgb(0x1e, 0x21, 0x28), panel: Color32::from_rgb(0x28, 0x2c, 0x34), accent: Color32::from_rgb(0x4e, 0xa8, 0xff),
+        text: Color32::from_rgb(0xe3, 0xe6, 0xec), add: Color32::from_rgb(0x5c, 0xc9, 0x6a), del: Color32::from_rgb(0xe6, 0x6a, 0x6a), row: 32.0, font: 14.0, zoom: 1.0 } }
 }
 fn cfg_dir() -> PathBuf { PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("GitMastardy") }
 fn hex(c: Color32) -> String { format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b()) }
@@ -28,7 +28,9 @@ fn unhex(s: &str) -> Option<Color32> { let s = s.strip_prefix('#')?; let n = u32
 impl Settings {
     fn load() -> Self {
         let mut s = Settings::default();
-        for l in std::fs::read_to_string(cfg_dir().join("settings.txt")).unwrap_or_default().lines() {
+        let txt = std::fs::read_to_string(cfg_dir().join("settings.txt")).unwrap_or_default();
+        if !txt.lines().any(|l| l == "v=2") { return s; } // settings from the old look would override the new default theme
+        for l in txt.lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
             match k { "bg" => s.bg = unhex(v).unwrap_or(s.bg), "panel" => s.panel = unhex(v).unwrap_or(s.panel), "accent" => s.accent = unhex(v).unwrap_or(s.accent),
                 "text" => s.text = unhex(v).unwrap_or(s.text), "add" => s.add = unhex(v).unwrap_or(s.add), "del" => s.del = unhex(v).unwrap_or(s.del),
@@ -38,7 +40,7 @@ impl Settings {
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(cfg_dir());
-        let _ = std::fs::write(cfg_dir().join("settings.txt"), format!("bg={}\npanel={}\naccent={}\ntext={}\nadd={}\ndel={}\nrow={}\nfont={}\nzoom={}\n",
+        let _ = std::fs::write(cfg_dir().join("settings.txt"), format!("v=2\nbg={}\npanel={}\naccent={}\ntext={}\nadd={}\ndel={}\nrow={}\nfont={}\nzoom={}\n",
             hex(self.bg), hex(self.panel), hex(self.accent), hex(self.text), hex(self.add), hex(self.del), self.row, self.font, self.zoom));
     }
 }
@@ -174,7 +176,7 @@ enum Act {
     Select(Option<String>), OpenFile(String, Src, bool), Run(&'static str, Op), Popup(Popup), Name(NameKind), Copy(String),
     Dir(String), Sec(String), Reveal(String), Cleanup, CloseFile, Tab(Tab), Hunk(usize), Reload,
     OpenRepo(String), NewTab, SwitchTab(usize), CloseTab(usize), ToggleHide(String), ShowAll, Undo, Redo,
-    SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, AllFiles(bool), AskOpen,
+    SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, AllFiles(bool), AskOpen, Terminal,
 }
 enum Msg { Snap(String, Snap), Done(String, &'static str, R, Snap), Cleanup(String, CleanupInfo) }
 struct Toast { msg: String, err: bool, at: Instant }
@@ -183,13 +185,13 @@ struct Toast { msg: String, err: bool, at: Instant }
 #[derive(Clone, PartialEq)] struct Pos { branch: Option<String>, hash: String }
 #[derive(Default)] struct Search { open: bool, text: String, matches: Vec<usize>, idx: usize }
 struct RepoState {
-    repo: String, snap: Snap, lanes: Vec<Lane>, gw: f32, sel: Option<String>, files: Vec<Entry>, details: Option<Details>, cur: Option<Cur>, msg: String,
+    repo: String, snap: Snap, lanes: Vec<Lane>, gw: f32, sel: Option<String>, files: Vec<Entry>, details: Option<Details>, cur: Option<Cur>, msg: String, desc: String, amend: bool,
     scroll_to: Option<usize>, collapsed: HashSet<String>, hidden: HashSet<String>, undo: Vec<Pos>, redo: Vec<Pos>, pending: Option<Pos>, skip_record: bool,
     search: Search, all_files: bool, filter: String,
 }
 impl RepoState {
     fn new(repo: String) -> Self {
-        RepoState { repo, snap: Snap::default(), lanes: vec![], gw: 40.0, sel: None, files: vec![], details: None, cur: None, msg: String::new(), scroll_to: None,
+        RepoState { repo, snap: Snap::default(), lanes: vec![], gw: 40.0, sel: None, files: vec![], details: None, cur: None, msg: String::new(), desc: String::new(), amend: false, scroll_to: None,
             collapsed: HashSet::new(), hidden: HashSet::new(), undo: vec![], redo: vec![], pending: None, skip_record: false, search: Search::default(), all_files: false, filter: String::new() }
     }
     fn pos(&self) -> Pos { let h = &self.snap.head; Pos { branch: if h.branch.starts_with('(') { None } else { Some(h.branch.clone()) }, hash: h.oid.clone() } }
@@ -268,7 +270,7 @@ impl App {
     fn run(&mut self, name: &'static str, op: Op) {
         if self.busy.is_some() || self.t.repo.is_empty() { return; }
         self.busy = Some(name); self.busy_net = op.is_net(); self.cancelling = false;
-        self.t.pending = if matches!(op, Op::Commit(_) | Op::Merge { .. } | Op::Rebase(_) | Op::CherryPick(_) | Op::Revert(_) | Op::Reset { .. } | Op::Pull(_) | Op::Checkout { .. } | Op::CheckoutCommit(_) | Op::Branch { .. }) { Some(self.t.pos()) } else { None };
+        self.t.pending = if matches!(op, Op::Commit(_) | Op::Amend(_) | Op::Merge { .. } | Op::Rebase(_) | Op::CherryPick(_) | Op::Revert(_) | Op::Reset { .. } | Op::Pull(_) | Op::Checkout { .. } | Op::CheckoutCommit(_) | Op::Branch { .. }) { Some(self.t.pos()) } else { None };
         let job = Job::new(if op.is_net() { Some(NET_TIMEOUT) } else { None }); self.job = Some(job.clone());
         let (tx, repo, hidden, ctx) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone());
         std::thread::spawn(move || { let res = with_job(job, || op.exec(&repo)); let snap = Snap::load(&repo, &hidden); let _ = tx.send(Msg::Done(repo, name, res, snap)); ctx.request_repaint(); });
@@ -287,7 +289,7 @@ impl App {
                     match res {
                         Ok(o) => {
                             if here {
-                                if name == "Commit" { self.t.msg.clear(); }
+                                if name == "Commit" { self.t.msg.clear(); self.t.desc.clear(); self.t.amend = false; }
                                 let before = self.t.pending.take();
                                 if self.t.skip_record { self.t.skip_record = false; }
                                 else if let Some(b) = before { if b != self.t.pos() { self.t.undo.push(b); self.t.redo.clear(); } }
@@ -474,6 +476,10 @@ impl App {
                 let rev = c.src == Src::Staged; self.run("Hunk", Op::ApplyHunk { patch, reverse: rev });
             },
             Act::Reload => self.spawn_load(),
+            Act::Terminal => { // a console in the repo folder; the launcher itself stays hidden
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("cmd").args(["/c", "start", "", "/D", &self.t.repo, "cmd"]).creation_flags(0x0800_0000).spawn();
+            }
             Act::OpenRepo(p) => self.open_repo(p),
             Act::NewTab => if self.busy.is_none() { self.new_tab() },
             Act::SwitchTab(i) => if self.busy.is_none() { self.switch_to(i); self.save_tabs(); self.spawn_load(); },

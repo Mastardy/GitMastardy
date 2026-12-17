@@ -331,7 +331,7 @@ pub enum Op {
     Merge { rf: String, unrelated: bool }, Rebase(String), RenameBranch { from: String, to: String }, DeleteBranch { name: String, force: bool },
     DeleteRemoteBranch(String), DeleteTag(String), PushTag(String), Stash, Pop, StashApply { i: usize, pop: bool }, StashDrop(usize),
     Ignore { patterns: Vec<String>, untrack: bool }, Cleanup(String), CherryPick(String), Revert(String), Reset { hash: String, mode: String }, Tag { name: String, hash: String },
-    Restore { branch: Option<String>, hash: String }, SubmoduleUpdate,
+    Restore { branch: Option<String>, hash: String }, SubmoduleUpdate, Amend(String),
 }
 
 impl Op {
@@ -341,6 +341,7 @@ impl Op {
             Op::Stage(f) => { need(f)?; let mut a = vec!["add", "--"]; a.extend(sv(f)); ga(r, &a) }
             Op::Unstage(f) => { need(f)?; let mut a = vec!["restore", "--staged", "--"]; a.extend(sv(f)); ga(r, &a) } // fails in a repo with zero commits
             Op::Commit(m) => { if m.trim().is_empty() { return Err("empty commit message".into()); } ga(r, &["commit", "-m", m]) }
+            Op::Amend(m) => { if m.trim().is_empty() { return Err("empty commit message".into()); } ga(r, &["commit", "--amend", "-m", m]) }
             Op::ApplyHunk { patch, reverse } => { let mut a = vec!["apply", "--cached", "--recount"]; if *reverse { a.push("-R"); } a.push("-"); gi(r, &a, patch) }
             Op::Discard { files, staged } => {
                 need(files)?; let want: HashSet<&String> = files.iter().collect();
