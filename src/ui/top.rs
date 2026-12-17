@@ -41,7 +41,9 @@ impl App {
         egui::Panel::top("bar").frame(frame).show(ui, |ui| {
             let h = self.t.snap.head.clone(); let idle = self.busy.is_none() && !self.t.repo.is_empty();
             let dim = self.settings.text.gamma_multiply(0.6);
+            let frame_rect = ui.max_rect();
             ui.horizontal(|ui| {
+                let top = ui.cursor().top();
                 ui.vertical(|ui| {
                     ui.label(RichText::new("repository").color(dim).size(12.0));
                     ui.menu_button(RichText::new(format!("{}  ▾", repo_name(&self.t.repo))).strong().size(19.0), |ui| {
@@ -65,7 +67,11 @@ impl App {
                         if let Some(u) = &h.upstream { r.response.on_hover_text(format!("tracking {u}")); }
                     });
                 }
-                ui.add_space(28.0);
+                // the action buttons sit in the middle of the bar, whatever the selectors on the left take
+                let group_w = 10.0 * 62.0 + 11.0 * 4.0 + 28.0;
+                let x0 = (frame_rect.center().x - group_w / 2.0).max(ui.cursor().left() + 24.0);
+                let area = Rect::from_min_size(Pos2::new(x0, top), Vec2::new(group_w + 8.0, 56.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (can_undo, can_redo) = (!self.t.undo.is_empty() && idle, !self.t.redo.is_empty() && idle);
                 if tool_btn(ui, "↶", "Undo", "Go back to where the branch was before the last commit, merge, reset, ...", can_undo) { acts.push(Act::Undo); }
@@ -80,18 +86,18 @@ impl App {
                 ui.add_space(14.0);
                 if tool_btn(ui, ">_", "Terminal", "Open a terminal in the repository folder", !self.t.repo.is_empty()) { acts.push(Act::Terminal); }
                 if tool_btn(ui, "♻", "Clean up", "Remove stashes, backup branches and unreachable commits", idle) { acts.push(Act::Cleanup); }
-                if let Some(op) = h.op {
-                    ui.separator();
-                    ui.colored_label(ORANGE, format!("{} in progress{}", cap(op), if h.conflicts > 0 { format!(" · {} conflicted", h.conflicts) } else { " · conflicts resolved".into() }));
-                    if ui.add_enabled(idle, egui::Button::new("Continue")).clicked() { acts.push(Act::Run("Continue", Op::Continue)); }
-                    if ui.add_enabled(idle, egui::Button::new("Abort")).clicked() {
-                        acts.push(Act::Popup(confirm("Abort?", vec![B::P("This throws away the operation in progress, including any conflict fixes, and puts your branch back exactly as it was before.".into())], "Abort", "Abort", Op::Abort)));
-                    }
-                }
-                if let Some(bz) = self.busy { ui.spinner(); ui.label(format!("{bz}...")); }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!self.t.repo.is_empty(), egui::Button::new(RichText::new("🔍").size(20.0)).frame(false)).on_hover_text("Search commits (Ctrl+F)").clicked() { acts.push(Act::SearchOpen); }
                     if ui.add_enabled(idle, egui::Button::new(RichText::new("⟲").size(21.0)).frame(false)).on_hover_text("Reload").clicked() { acts.push(Act::Reload); }
+                    if let Some(bz) = self.busy { ui.label(format!("{bz}...")); ui.spinner(); }
+                    if let Some(op) = h.op { // right-to-left: Abort, Continue, then the message
+                        if ui.add_enabled(idle, egui::Button::new("Abort")).clicked() {
+                            acts.push(Act::Popup(confirm("Abort?", vec![B::P("This throws away the operation in progress, including any conflict fixes, and puts your branch back exactly as it was before.".into())], "Abort", "Abort", Op::Abort)));
+                        }
+                        if ui.add_enabled(idle, egui::Button::new("Continue")).clicked() { acts.push(Act::Run("Continue", Op::Continue)); }
+                        ui.colored_label(ORANGE, format!("{} in progress{}", cap(op), if h.conflicts > 0 { format!(" · {} conflicted", h.conflicts) } else { " · conflicts resolved".into() }));
+                    }
                 });
             });
         });
