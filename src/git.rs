@@ -1,6 +1,10 @@
 // Backend: everything the web version's server.js does, shelling out to git.exe.
 use std::collections::HashSet;
-use std::io::Write;
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
@@ -18,16 +22,86 @@ impl From<&str> for GErr { fn from(msg: &str) -> Self { msg.to_string().into() }
 fn ge(code: &'static str, msg: impl Into<String>) -> GErr { GErr { code, msg: msg.into(), ..Default::default() } }
 pub type R<T = String> = Result<T, GErr>;
 
+// ---------- jobs: progress, cancel, timeout ----------
+// A long operation runs on a worker thread inside `with_job`; every git process it spawns then reports progress to the Job and can be cancelled.
+#[derive(Default, Clone)]
+pub struct Progress { pub step: String, pub pct: Option<f32>, pub detail: String }
+pub struct Job { pub cancel: AtomicBool, pub timeout: Option<Duration>, pub started: Instant, p: Mutex<Progress> }
+impl Job {
+    pub fn new(timeout: Option<Duration>) -> Arc<Job> { Arc::new(Job { cancel: AtomicBool::new(false), timeout, started: Instant::now(), p: Mutex::new(Progress::default()) }) }
+    pub fn progress(&self) -> Progress { self.p.lock().map(|p| p.clone()).unwrap_or_default() }
+    pub fn set(&self, f: impl FnOnce(&mut Progress)) { if let Ok(mut p) = self.p.lock() { f(&mut p); } }
+}
+thread_local! { static CUR: RefCell<Option<Arc<Job>>> = const { RefCell::new(None) }; }
+pub fn with_job<T>(j: Arc<Job>, f: impl FnOnce() -> T) -> T { CUR.with(|c| *c.borrow_mut() = Some(j)); let r = f(); CUR.with(|c| *c.borrow_mut() = None); r }
+
+fn step_for(args: &[&str]) -> Option<&'static str> { // what to tell the user while this git command runs
+    Some(match *args.iter().find(|a| !a.starts_with('-'))? {
+        "fetch" => "Fetching from the remote", "push" => "Pushing to the remote", "merge" => "Merging", "rebase" => "Rebasing", "cherry-pick" => "Cherry-picking",
+        "revert" => "Reverting", "reset" => "Resetting", "stash" => "Stashing", "commit" => "Committing", "switch" => "Switching branch", "gc" => "Compacting the repository",
+        "reflog" => "Clearing old history", "fsck" => "Checking the repository", "clean" | "restore" | "rm" | "add" => "Updating files", "branch" | "tag" => "Updating refs", _ => return None,
+    })
+}
+// "Receiving objects:  45% (45/100), 1.2 MiB | 2 MiB/s" -> ("Receiving objects", 0.45, "(45/100), ...")
+fn parse_progress(line: &str) -> Option<(String, f32, String)> {
+    let l = line.trim().trim_start_matches("remote:").trim();
+    let (ci, pi) = (l.find(':')?, l.find('%')?);
+    if ci > pi || !l[ci + 1..pi].trim().chars().all(|c| c.is_ascii_digit()) || l[ci + 1..pi].trim().is_empty() { return None; }
+    let pct: f32 = l[ci + 1..pi].trim().parse().ok()?;
+    Some((l[..ci].trim().to_string(), pct / 100.0, l[pi + 1..].trim().trim_start_matches(',').trim().to_string())).filter(|x| !x.0.is_empty())
+}
+fn cancelled() -> GErr { ge("cancelled", "Cancelled.") }
+fn kill_tree(ch: &mut std::process::Child) { // git spawns helpers (ssh, remote-https): take them all down
+    let _ = Command::new("taskkill").args(["/PID", &ch.id().to_string(), "/T", "/F"]).creation_flags(NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = ch.kill(); let _ = ch.wait();
+}
+fn feed(line: &str, job: &Option<Arc<Job>>, acc: &mut String) { // progress lines go to the Job, everything else is kept as git's message
+    match parse_progress(line) {
+        Some((step, pct, detail)) => { if let Some(j) = job { j.set(|p| { p.step = step; p.pct = Some(pct); p.detail = detail; }); } }
+        None => if !line.trim().is_empty() { acc.push_str(line); acc.push('\n'); },
+    }
+}
+
 fn exec(repo: &str, args: &[&str], input: Option<&str>) -> R<(String, String)> {
+    let job = CUR.with(|c| c.borrow().clone());
+    if let Some(j) = &job {
+        if j.cancel.load(Ordering::Relaxed) { return Err(cancelled()); }
+        if let Some(s) = step_for(args) { j.set(|p| { p.step = s.into(); p.pct = None; p.detail.clear(); }); }
+    }
     let mut c = Command::new("git");
     c.arg("-C").arg(repo).args(args).env("GIT_EDITOR", "true").env("GIT_TERMINAL_PROMPT", "0")
         .creation_flags(NO_WINDOW).stdout(Stdio::piped()).stderr(Stdio::piped())
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }); // null stdin: a credential prompt fails instead of hanging
     let mut ch = c.spawn().map_err(|e| format!("cannot run git: {e}"))?;
     if let (Some(i), Some(mut si)) = (input, ch.stdin.take()) { let _ = si.write_all(i.as_bytes()); }
-    let o = ch.wait_with_output().map_err(|e| e.to_string())?;
-    let (out, err) = (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned());
-    if o.status.success() { return Ok((out, err)); }
+    let (mut so, mut se) = (ch.stdout.take().unwrap(), ch.stderr.take().unwrap());
+    let out_t = std::thread::spawn(move || { let mut b = Vec::new(); let _ = so.read_to_end(&mut b); b });
+    let jp = job.clone();
+    let err_t = std::thread::spawn(move || { // progress rewrites its own line with \r, so split on both
+        let (mut acc, mut cur, mut buf) = (String::new(), Vec::<u8>::new(), [0u8; 4096]);
+        loop {
+            match se.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => for &b in &buf[..n] { if b == b'\r' || b == b'\n' { if !cur.is_empty() { feed(&String::from_utf8_lossy(&cur), &jp, &mut acc); cur.clear(); } } else { cur.push(b); } },
+            }
+        }
+        if !cur.is_empty() { feed(&String::from_utf8_lossy(&cur), &jp, &mut acc); }
+        acc
+    });
+    let status = match &job {
+        None => ch.wait().map_err(|e| e.to_string())?,
+        Some(j) => loop {
+            if let Some(s) = ch.try_wait().map_err(|e| e.to_string())? { break s; }
+            let stop = if j.cancel.load(Ordering::Relaxed) { Some(cancelled()) }
+                else if j.timeout.map_or(false, |t| j.started.elapsed() > t) {
+                    Some(ge("timeout", format!("Timed out after {} seconds, so I stopped it. The remote may be unreachable, or waiting for a login (run the same command once in a terminal to see).", j.timeout.map_or(0, |t| t.as_secs()))))
+                } else { None };
+            if let Some(e) = stop { kill_tree(&mut ch); let _ = out_t.join(); let _ = err_t.join(); return Err(e); }
+            std::thread::sleep(Duration::from_millis(20));
+        },
+    };
+    let out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned(); let err = err_t.join().unwrap_or_default();
+    if status.success() { return Ok((out, err)); }
     let m = if !err.trim().is_empty() { err.trim() } else if !out.trim().is_empty() { out.trim() } else { "git failed" };
     Err(m.into())
 }
@@ -52,38 +126,64 @@ impl Entry {
     pub fn conflict(&self) -> bool { self.code[0] == 'U' || self.code[1] == 'U' || self.code == ['A', 'A'] || self.code == ['D', 'D'] }
 }
 #[derive(Clone, Default)]
-pub struct Head { pub branch: String, pub upstream: Option<String>, pub ahead: u32, pub behind: u32, pub stashes: usize, pub op: Option<&'static str>, pub conflicts: usize }
+pub struct Head { pub oid: String, pub branch: String, pub upstream: Option<String>, pub ahead: u32, pub behind: u32, pub stashes: usize, pub op: Option<&'static str>, pub conflicts: usize }
 #[derive(Default)]
-pub struct Snap { pub commits: Vec<Commit>, pub refs: Vec<RefInfo>, pub remotes: Vec<String>, pub stashes: Vec<Stash>, pub status: Vec<Entry>, pub head: Head, pub error: String }
+#[derive(Clone)]
+pub struct Sub { pub path: String, pub sha: String, pub state: char }
+#[derive(Clone, Default)]
+pub struct Details { pub hash: String, pub parents: Vec<String>, pub author: String, pub author_date: String, pub committer: String, pub committer_date: String, pub body: String }
+#[derive(Default)]
+pub struct Snap { pub total: usize, pub subs: Vec<Sub>, pub commits: Vec<Commit>, pub refs: Vec<RefInfo>, pub remotes: Vec<String>, pub stashes: Vec<Stash>, pub status: Vec<Entry>, pub head: Head, pub error: String }
 #[derive(Clone)]
 pub struct CleanupInfo { pub stashes: Vec<Stash>, pub backups: Vec<String>, pub unreachable: usize, pub size_kib: u64 }
 
 impl Snap {
-    pub fn load(repo: &str) -> Snap {
+    pub fn load(repo: &str, hidden: &[String]) -> Snap {
         let (mut commits, mut refs, mut stashes, mut status, mut head) = (Ok(vec![]), (vec![], vec![]), vec![], vec![], Head::default());
         std::thread::scope(|s| {
-            let a = s.spawn(|| log(repo)); let b = s.spawn(|| branches(repo)); let c = s.spawn(|| stash_list(repo));
+            let a = s.spawn(|| log(repo, hidden)); let b = s.spawn(|| branches(repo)); let c = s.spawn(|| stash_list(repo));
             let d = s.spawn(|| status_of(repo)); let e = s.spawn(|| head_of(repo));
             commits = a.join().unwrap(); refs = b.join().unwrap(); stashes = c.join().unwrap(); status = d.join().unwrap(); head = e.join().unwrap();
         });
         let remotes = std::mem::take(&mut refs.1);
+        let total = count_all(repo); let subs = submodules(repo);
         head.stashes = stashes.len(); head.conflicts = status.iter().filter(|e| e.conflict()).count(); head.op = op_state(repo);
         let (commits, error) = match commits { Ok(c) => (c, String::new()), Err(e) => (vec![], e.msg) };
-        Snap { commits, refs: refs.0, remotes, stashes, status, head, error }
+        Snap { total, subs, commits, refs: refs.0, remotes, stashes, status, head, error }
     }
 }
 
 fn remotes_of(r: &str) -> R<Vec<String>> { Ok(g(r, &["remote"])?.lines().filter(|l| !l.is_empty()).map(String::from).collect()) }
-fn log(r: &str) -> R<Vec<Commit>> {
-    // branches/remotes/tags (+ HEAD), not --all: --all also draws stash internals
-    let mut a = vec!["log", "--branches", "--remotes", "--tags"];
-    if ok(r, &["rev-parse", "--verify", "--quiet", "HEAD"]) { a.push("HEAD"); }
-    a.extend(["--date-order", "-n1000", "--format=%H%x1f%P%x1f%an%x1f%aI%x1f%D%x1f%s"]);
-    Ok(g(r, &a)?.lines().filter_map(|l| {
+fn log(r: &str, hidden: &[String]) -> R<Vec<Commit>> {
+    // branches/remotes/tags (+ HEAD), not --all: --all also draws stash internals. --exclude hides refs the user turned off; it applies to the next selector only
+    let mut a: Vec<String> = vec!["log".into()];
+    for (opt, prefix) in [("--branches", "refs/heads/"), ("--remotes", "refs/remotes/"), ("--tags", "refs/tags/")] {
+        for h in hidden { if let Some(n) = h.strip_prefix(prefix) { a.push(format!("--exclude={n}")); } }
+        a.push(opt.into());
+    }
+    let head_ref = g(r, &["symbolic-ref", "-q", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
+    if ok(r, &["rev-parse", "--verify", "--quiet", "HEAD"]) && !hidden.contains(&head_ref) { a.push("HEAD".into()); }
+    a.extend(["--date-order", "-n1000", "--format=%H%x1f%P%x1f%an%x1f%aI%x1f%D%x1f%s"].map(String::from));
+    Ok(g(r, &sv(&a))?.lines().filter_map(|l| {
         let f: Vec<&str> = l.split('\x1f').collect();
         (f.len() == 6).then(|| Commit { hash: f[0].into(), parents: f[1].split_whitespace().map(String::from).collect(), author: f[2].into(), date: f[3].into(),
             refs: f[4].split(", ").filter(|s| !s.is_empty()).map(String::from).collect(), subject: f[5].into() })
     }).collect())
+}
+fn count_all(r: &str) -> usize { g(r, &["rev-list", "--count", "--branches", "--remotes", "--tags"]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0) }
+fn submodules(r: &str) -> Vec<Sub> { // " 1a2b3c path (describe)": first char is the state (' ' ok, '-' not initialised, '+' out of date, 'U' conflict)
+    g(r, &["submodule", "status"]).unwrap_or_default().lines().filter(|l| l.len() > 2).map(|l| {
+        let state = l.chars().next().unwrap_or(' '); let mut p = l[1..].split_whitespace();
+        Sub { sha: p.next().unwrap_or("").chars().take(7).collect(), path: p.next().unwrap_or("").to_string(), state }
+    }).collect()
+}
+pub fn commit_details(r: &str, hash: &str) -> Option<Details> {
+    let o = g(r, &["show", "-s", "--format=%H%x1f%P%x1f%an%x1f%aI%x1f%cn%x1f%cI%x1f%B", hash]).ok()?;
+    let f: Vec<&str> = o.splitn(7, '\x1f').collect();
+    (f.len() == 7).then(|| Details { hash: f[0].into(), parents: f[1].split_whitespace().map(String::from).collect(), author: f[2].into(), author_date: f[3].into(), committer: f[4].into(), committer_date: f[5].into(), body: f[6].trim().to_string() })
+}
+pub fn tree_files(r: &str, hash: &str) -> Vec<Entry> { // every file in the commit's snapshot ("View all files")
+    g(r, &["ls-tree", "-r", "--name-only", "-z", hash]).unwrap_or_default().split('\0').filter(|s| !s.is_empty()).take(20000).map(|f| Entry { code: [' ', ' '], file: f.to_string() }).collect()
 }
 fn branches(r: &str) -> (Vec<RefInfo>, Vec<String>) {
     let remotes = remotes_of(r).unwrap_or_default();
@@ -122,7 +222,8 @@ fn head_of(r: &str) -> Head {
     let Ok(out) = out else { return Head { branch: "(not a repo)".into(), ..Default::default() } };
     let mut h = Head::default();
     for l in out.lines() {
-        if let Some(x) = l.strip_prefix("# branch.head ") { h.branch = x.into(); }
+        if let Some(x) = l.strip_prefix("# branch.oid ") { h.oid = x.into(); }
+        else if let Some(x) = l.strip_prefix("# branch.head ") { h.branch = x.into(); }
         else if let Some(x) = l.strip_prefix("# branch.upstream ") { h.upstream = Some(x.into()); }
         else if let Some(x) = l.strip_prefix("# branch.ab ") { let mut p = x.split(' '); h.ahead = p.next().and_then(|s| s.trim_start_matches('+').parse().ok()).unwrap_or(0); h.behind = p.next().and_then(|s| s.trim_start_matches('-').parse().ok()).unwrap_or(0); }
     }
@@ -230,9 +331,11 @@ pub enum Op {
     Merge { rf: String, unrelated: bool }, Rebase(String), RenameBranch { from: String, to: String }, DeleteBranch { name: String, force: bool },
     DeleteRemoteBranch(String), DeleteTag(String), PushTag(String), Stash, Pop, StashApply { i: usize, pop: bool }, StashDrop(usize),
     Ignore { patterns: Vec<String>, untrack: bool }, Cleanup(String), CherryPick(String), Revert(String), Reset { hash: String, mode: String }, Tag { name: String, hash: String },
+    Restore { branch: Option<String>, hash: String }, SubmoduleUpdate,
 }
 
 impl Op {
+    pub fn is_net(&self) -> bool { matches!(self, Op::Pull(_) | Op::Push { .. } | Op::Fetch(_) | Op::DeleteRemoteBranch(_) | Op::PushTag(_) | Op::SubmoduleUpdate) }
     pub fn exec(&self, r: &str) -> R {
         match self {
             Op::Stage(f) => { need(f)?; let mut a = vec!["add", "--"]; a.extend(sv(f)); ga(r, &a) }
@@ -292,8 +395,8 @@ impl Op {
                 if op == "merge" { ga(r, &["commit", "--no-edit"]) } else { with_conflicts(r, &[op, "--continue"]) }
             }
             Op::Fetch(rm) => match rm {
-                None => ga(r, &["fetch", "--all", "--prune"]),
-                Some(x) => { if !remotes_of(r)?.contains(x) { return Err(format!("unknown remote {x}").into()); } ga(r, &["fetch", "--prune", x]) }
+                None => ga(r, &["fetch", "--all", "--prune", "--progress"]),
+                Some(x) => { if !remotes_of(r)?.contains(x) { return Err(format!("unknown remote {x}").into()); } ga(r, &["fetch", "--prune", "--progress", x]) }
             },
             Op::Merge { rf, unrelated } => { // merge any branch/tag/commit into the current branch
                 resolve_ref(r, rf)?; in_progress(r)?;
@@ -314,7 +417,7 @@ impl Op {
                 let n = ref_name(r, name)?; let remotes = remotes_of(r)?;
                 if remotes.is_empty() { return Err(ge("noremote", "This repository has no remote configured, so there is nowhere to push to.")); }
                 let rm = if remotes.iter().any(|x| x == "origin") { "origin".to_string() } else { remotes[0].clone() };
-                ga(r, &["push", &rm, &format!("refs/tags/{n}")])
+                ga(r, &["push", "--progress", &rm, &format!("refs/tags/{n}")])
             }
             Op::Stash => ga(r, &["stash", "push", "--include-untracked"]),
             Op::Pop => ga(r, &["stash", "pop"]),
@@ -341,6 +444,16 @@ impl Op {
                 if !["soft", "mixed", "hard"].contains(&mode.as_str()) { return Err("bad reset mode".into()); }
                 ga(r, &["reset", &format!("--{mode}"), &resolve_ref(r, hash)?]).map(|o| if o.is_empty() { format!("reset --{mode} done") } else { o })
             }
+            Op::Restore { branch, hash } => { // undo / redo: go back to where the branch (and HEAD) was, keeping uncommitted work (reset --keep refuses if it would lose any)
+                let cur = g(r, &["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default().trim().to_string();
+                match branch {
+                    Some(b) => if *b != cur { ga(r, &["switch", &ref_name(r, b)?])?; },
+                    None => if !cur.is_empty() { ga(r, &["switch", "--detach", &resolve_ref(r, hash)?])?; },
+                }
+                if g(r, &["rev-parse", "HEAD"])?.trim() != hash { ga(r, &["reset", "--keep", &resolve_ref(r, hash)?])?; }
+                Ok("Restored".into())
+            }
+            Op::SubmoduleUpdate => ga(r, &["submodule", "update", "--init", "--recursive", "--progress"]),
             Op::Tag { name, hash } => { let n = ref_name(r, name)?; ga(r, &["tag", &n, &resolve_ref(r, hash)?]).map(|o| if o.is_empty() { format!("tag {n} created") } else { o }) }
         }
     }
@@ -351,7 +464,7 @@ fn push(r: &str, branch: Option<&str>, force: bool) -> R {
     let cur = g(r, &["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default().trim().to_string();
     let other = match branch { Some(b) if b != cur => Some(ref_name(r, b)?), _ => None };
     let noremote = || ge("noremote", "This repository has no remote configured, so there is nowhere to push to.");
-    let mut args: Vec<String> = vec!["push".into()]; args.extend(fl.iter().map(|s| s.to_string()));
+    let mut args: Vec<String> = vec!["push".into(), "--progress".into()]; args.extend(fl.iter().map(|s| s.to_string()));
     if let Some(o) = &other { // a branch that isn't checked out: push it to its configured remote branch (or same name)
         if !ref_exists(r, &format!("refs/heads/{o}")) { return Err(format!("no local branch {o}").into()); }
         let cfg = |k: &str| g(r, &["config", "--get", &format!("branch.{o}.{k}")]).map(|x| x.trim().to_string()).unwrap_or_default();
@@ -376,9 +489,9 @@ fn pull(r: &str, mode: &str) -> R {
     in_progress(r)?;
     if branch.is_empty() { return Err(ge("detached", "HEAD is detached (not on a branch). Check out a branch before pulling.")); }
     let up = match upstream(r) {
-        Some(u) => { ga(r, &["fetch", "--prune"])?; u }
+        Some(u) => { ga(r, &["fetch", "--prune", "--progress"])?; u }
         None => {
-            ga(r, &["fetch", "--all", "--prune"])?;
+            ga(r, &["fetch", "--all", "--prune", "--progress"])?;
             let remotes = remotes_of(r)?;
             let cands: Vec<String> = remotes.iter().filter(|x| ref_exists(r, &format!("refs/remotes/{x}/{branch}"))).map(|x| format!("{x}/{branch}")).collect();
             let cand = if cands.contains(&format!("origin/{branch}")) { Some(format!("origin/{branch}")) } else { cands.first().cloned() };
@@ -452,11 +565,61 @@ mod tests {
     fn read(r: &str, f: &str) -> String { std::fs::read_to_string(Path::new(r).join(f)).unwrap().replace("\r\n", "\n") }
 
     #[test]
+    fn details_hidden_undo() {
+        let d = tmp("det"); let r = d.as_str(); init(r);
+        commit(r, "a.txt", "1\n", "first\n\nbody line"); let one = head(r);
+        Op::Branch { name: "feat".into(), from: None }.exec(r).unwrap(); commit(r, "f.txt", "f\n", "feat work");
+        Op::Checkout { name: "main".into(), remote: false }.exec(r).unwrap(); commit(r, "b.txt", "b\n", "second"); let two = head(r);
+        let dt = commit_details(r, &one).unwrap(); assert_eq!((dt.author.as_str(), dt.body.as_str()), ("t", "first\n\nbody line")); assert!(dt.parents.is_empty());
+        assert_eq!(commit_details(r, &two).unwrap().parents, vec![one.clone()]);
+        assert_eq!(tree_files(r, &two).len(), 2); assert_eq!(Snap::load(r, &[]).head.oid, two);
+        // hiding a branch removes its commits from the graph, and the total stays honest
+        let all = Snap::load(r, &[]); assert_eq!(all.commits.len(), 3); assert_eq!(all.total, 3);
+        let s = Snap::load(r, &["refs/heads/feat".to_string()]); assert_eq!(s.commits.len(), 2); assert_eq!(s.total, 3);
+        let s = Snap::load(r, &["refs/heads/main".to_string()]); assert_eq!(s.commits.len(), 2, "hiding the checked-out branch must not bring it back through HEAD");
+        // undo / redo: step back to the first commit and forward again, keeping a dirty file
+        w(r, "dirty.txt", "x");
+        Op::Restore { branch: Some("main".into()), hash: one.clone() }.exec(r).unwrap(); assert_eq!(head(r), one); assert!(Path::new(r).join("dirty.txt").exists());
+        Op::Restore { branch: Some("main".into()), hash: two.clone() }.exec(r).unwrap(); assert_eq!(head(r), two);
+        // undoing a branch switch
+        Op::Checkout { name: "feat".into(), remote: false }.exec(r).unwrap();
+        Op::Restore { branch: Some("main".into()), hash: two.clone() }.exec(r).unwrap(); assert_eq!(Snap::load(r, &[]).head.branch, "main");
+        Op::Restore { branch: None, hash: one.clone() }.exec(r).unwrap(); assert_eq!(Snap::load(r, &[]).head.branch, "(detached)"); assert_eq!(head(r), one);
+        assert!(Snap::load(r, &[]).subs.is_empty());
+    }
+
+    #[test]
+    fn progress_lines() {
+        assert_eq!(parse_progress("Receiving objects:  45% (45/100), 1.2 MiB | 2.0 MiB/s"), Some(("Receiving objects".into(), 0.45, "(45/100), 1.2 MiB | 2.0 MiB/s".into())));
+        assert_eq!(parse_progress("remote: Compressing objects: 100% (3/3), done.").map(|x| (x.0, x.1)), Some(("Compressing objects".into(), 1.0)));
+        assert!(parse_progress("fatal: unable to access 'x': 50% of nothing").is_none()); // real errors are not swallowed as progress
+        assert!(parse_progress("To origin\n   abc..def  main -> main").is_none());
+    }
+    #[test]
+    fn cancel_and_timeout() {
+        let d = tmp("job"); let r = d.as_str(); init(r);
+        let slow = ["-c", "alias.slow=!sleep 20", "slow"]; // a git command that takes 20s
+        // cancel: stops within a second and takes the process tree with it
+        let j = Job::new(None); let j2 = j.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); j2.cancel.store(true, Ordering::Relaxed); });
+        let t = Instant::now(); let e = with_job(j, || ga(r, &slow)).unwrap_err();
+        assert_eq!(e.code, "cancelled"); assert!(t.elapsed() < Duration::from_secs(5), "cancel took {:?}", t.elapsed());
+        // an already-cancelled job refuses to start another step (multi-step ops stop cleanly)
+        let j = Job::new(None); j.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(with_job(j, || ga(r, &["status"])).unwrap_err().code, "cancelled");
+        // timeout
+        let t = Instant::now(); let e = with_job(Job::new(Some(Duration::from_millis(500))), || ga(r, &slow)).unwrap_err();
+        assert_eq!(e.code, "timeout"); assert!(t.elapsed() < Duration::from_secs(5));
+        // normal commands are unaffected, and later calls outside a job still work
+        assert!(with_job(Job::new(Some(Duration::from_secs(30))), || ga(r, &["status"])).is_ok()); assert!(ga(r, &["status"]).is_ok());
+    }
+
+    #[test]
     fn basic_ops() {
         let d = tmp("basic"); let r = d.as_str(); init(r);
         commit(r, "a.txt", "1\n", "one"); commit(r, "b.txt", "b\n", "two");
         let two = head(r);
-        assert_eq!(Snap::load(r).commits.len(), 2);
+        assert_eq!(Snap::load(r, &[]).commits.len(), 2);
         // branch / checkout / unmerged delete / rename
         Op::Branch { name: "feat".into(), from: None }.exec(r).unwrap(); commit(r, "f.txt", "f\n", "feat work");
         Op::Checkout { name: "main".into(), remote: false }.exec(r).unwrap();
@@ -465,25 +628,25 @@ mod tests {
         Op::DeleteBranch { name: "feat2".into(), force: true }.exec(r).unwrap();
         assert!(Op::Branch { name: "--x".into(), from: None }.exec(r).is_err());
         // tags
-        Op::Tag { name: "v1".into(), hash: two.clone() }.exec(r).unwrap(); assert!(Snap::load(r).refs.iter().any(|b| b.name == "v1"));
-        Op::DeleteTag("v1".into()).exec(r).unwrap(); assert!(!Snap::load(r).refs.iter().any(|b| b.name == "v1"));
+        Op::Tag { name: "v1".into(), hash: two.clone() }.exec(r).unwrap(); assert!(Snap::load(r, &[]).refs.iter().any(|b| b.name == "v1"));
+        Op::DeleteTag("v1".into()).exec(r).unwrap(); assert!(!Snap::load(r, &[]).refs.iter().any(|b| b.name == "v1"));
         // stash / apply / drop / pop
         w(r, "a.txt", "dirty\n"); w(r, "new.txt", "n\n");
-        Op::Stash.exec(r).unwrap(); assert!(Snap::load(r).status.is_empty()); assert_eq!(Snap::load(r).stashes.len(), 1);
-        Op::StashApply { i: 0, pop: false }.exec(r).unwrap(); assert_eq!(Snap::load(r).status.len(), 2);
-        Op::Discard { files: vec!["a.txt".into(), "new.txt".into()], staged: false }.exec(r).unwrap(); assert!(Snap::load(r).status.is_empty());
+        Op::Stash.exec(r).unwrap(); assert!(Snap::load(r, &[]).status.is_empty()); assert_eq!(Snap::load(r, &[]).stashes.len(), 1);
+        Op::StashApply { i: 0, pop: false }.exec(r).unwrap(); assert_eq!(Snap::load(r, &[]).status.len(), 2);
+        Op::Discard { files: vec!["a.txt".into(), "new.txt".into()], staged: false }.exec(r).unwrap(); assert!(Snap::load(r, &[]).status.is_empty());
         assert!(!Path::new(r).join("new.txt").exists());
-        Op::StashApply { i: 0, pop: true }.exec(r).unwrap(); assert_eq!(Snap::load(r).stashes.len(), 0);
+        Op::StashApply { i: 0, pop: true }.exec(r).unwrap(); assert_eq!(Snap::load(r, &[]).stashes.len(), 0);
         Op::Discard { files: vec!["a.txt".into(), "new.txt".into()], staged: false }.exec(r).unwrap();
         // staged discard back to HEAD
         w(r, "a.txt", "staged\n"); Op::Stage(vec!["a.txt".into()]).exec(r).unwrap();
-        Op::Discard { files: vec!["a.txt".into()], staged: true }.exec(r).unwrap(); assert_eq!(read(r, "a.txt"), "1\n"); assert!(Snap::load(r).status.is_empty());
+        Op::Discard { files: vec!["a.txt".into()], staged: true }.exec(r).unwrap(); assert_eq!(read(r, "a.txt"), "1\n"); assert!(Snap::load(r, &[]).status.is_empty());
         // hunk staging round trip
         w(r, "a.txt", "1\nmore\n");
         let diff = diff_text(r, "a.txt", None, false, false); assert!(diff.contains("@@"));
-        Op::ApplyHunk { patch: diff, reverse: false }.exec(r).unwrap(); assert!(Snap::load(r).status.iter().any(|e| e.file == "a.txt" && e.staged()));
+        Op::ApplyHunk { patch: diff, reverse: false }.exec(r).unwrap(); assert!(Snap::load(r, &[]).status.iter().any(|e| e.file == "a.txt" && e.staged()));
         let sd = diff_text(r, "a.txt", None, true, false);
-        Op::ApplyHunk { patch: sd, reverse: true }.exec(r).unwrap(); assert!(Snap::load(r).status.iter().all(|e| !e.staged()));
+        Op::ApplyHunk { patch: sd, reverse: true }.exec(r).unwrap(); assert!(Snap::load(r, &[]).status.iter().all(|e| !e.staged()));
         Op::Discard { files: vec!["a.txt".into()], staged: false }.exec(r).unwrap();
         // revert / reset
         Op::Revert(two.clone()).exec(r).unwrap(); assert!(!Path::new(r).join("b.txt").exists());
@@ -491,7 +654,7 @@ mod tests {
         Op::Reset { hash: two.clone(), mode: "soft".into() }.exec(r).unwrap();
         assert!(Op::Reset { hash: two.clone(), mode: "bogus".into() }.exec(r).is_err());
         // detached checkout, commit viewer helpers
-        Op::CheckoutCommit(two.clone()).exec(r).unwrap(); assert_eq!(Snap::load(r).head.branch, "(detached)");
+        Op::CheckoutCommit(two.clone()).exec(r).unwrap(); assert_eq!(Snap::load(r, &[]).head.branch, "(detached)");
         assert_eq!(code(Op::Pull(String::new()).exec(r)), "detached");
         Op::Checkout { name: "main".into(), remote: false }.exec(r).unwrap();
         let files = commit_files(r, &two); assert_eq!(files.len(), 1); assert_eq!(files[0].file, "b.txt");
@@ -500,7 +663,7 @@ mod tests {
         commit(r, "x.log", "l\n", "log");
         assert_eq!(code(Op::Ignore { patterns: vec!["*.log".into()], untrack: false }.exec(r)), "trackedignored");
         Op::Ignore { patterns: vec!["*.log".into()], untrack: true }.exec(r).unwrap();
-        assert!(Snap::load(r).status.iter().any(|e| e.file == "x.log" && e.code[0] == 'D'));
+        assert!(Snap::load(r, &[]).status.iter().any(|e| e.file == "x.log" && e.code[0] == 'D'));
         // delete guards
         w(r, "gone.txt", "x"); Op::Delete(vec!["gone.txt".into()]).exec(r).unwrap(); assert!(!Path::new(r).join("gone.txt").exists());
         assert!(Op::Delete(vec!["../evil".into()]).exec(r).is_err()); assert!(Op::Delete(vec![".git".into()]).exec(r).is_err()); assert!(Op::Delete(vec![".GIT/config".into()]).exec(r).is_err());
@@ -518,7 +681,7 @@ mod tests {
         Op::Checkout { name: "main".into(), remote: false }.exec(r).unwrap(); commit(r, "a.txt", "main\n", "main");
         let e = Op::Merge { rf: "other".into(), unrelated: false }.exec(r).unwrap_err();
         assert_eq!(e.code, "conflict"); assert_eq!(e.files, vec!["a.txt".to_string()]); assert_eq!(op_state(r), Some("merge"));
-        assert_eq!(Snap::load(r).head.conflicts, 1);
+        assert_eq!(Snap::load(r, &[]).head.conflicts, 1);
         assert_eq!(code(Op::Merge { rf: "other".into(), unrelated: false }.exec(r)), "inprogress");
         assert_eq!(code(Op::Continue.exec(r)), "conflict"); // still unresolved
         w(r, "a.txt", "fixed\n"); Op::Stage(vec!["a.txt".into()]).exec(r).unwrap(); Op::Continue.exec(r).unwrap();
@@ -548,10 +711,10 @@ mod tests {
         let ad = tmp("a"); let a = ad.as_str(); init(a); ga(a, &["remote", "add", "origin", &bare]).unwrap();
         commit(a, "f.txt", "1\n", "one");
         Op::Push { branch: None, force: false }.exec(a).unwrap(); // no upstream yet: sets it
-        let h = Snap::load(a).head; assert_eq!(h.upstream.as_deref(), Some("origin/main")); assert_eq!((h.ahead, h.behind), (0, 0));
+        let h = Snap::load(a, &[]).head; assert_eq!(h.upstream.as_deref(), Some("origin/main")); assert_eq!((h.ahead, h.behind), (0, 0));
         let bd = tmp("b"); let b = bd.as_str(); ga(".", &["clone", "-q", &bare, b]).unwrap(); cfg(b);
         commit(b, "f.txt", "2\n", "two"); Op::Push { branch: None, force: false }.exec(b).unwrap();
-        Op::Fetch(None).exec(a).unwrap(); assert_eq!(Snap::load(a).head.behind, 1);
+        Op::Fetch(None).exec(a).unwrap(); assert_eq!(Snap::load(a, &[]).head.behind, 1);
         Op::Pull(String::new()).exec(a).unwrap(); assert_eq!(read(a, "f.txt"), "2\n");
         assert!(Op::Pull(String::new()).exec(a).unwrap().starts_with("Already up to date"));
         // diverge
@@ -564,7 +727,7 @@ mod tests {
         commit(a, "j.txt", "j\n", "a2"); w(a, "dirty.txt", "d");
         assert_eq!(code(Op::Pull(String::new()).exec(a)), "diverged");
         Op::Pull("reset".into()).exec(a).unwrap();
-        let s = Snap::load(a); assert!(s.refs.iter().any(|b| is_backup(&b.full))); assert_eq!(s.stashes.len(), 1); assert!(!Path::new(a).join("j.txt").exists());
+        let s = Snap::load(a, &[]); assert!(s.refs.iter().any(|b| is_backup(&b.full))); assert_eq!(s.stashes.len(), 1); assert!(!Path::new(a).join("j.txt").exists());
         assert_eq!(cleanup_info(a).backups.len(), 1);
         Op::Cleanup("backups".into()).exec(a).unwrap(); Op::Cleanup("stashes".into()).exec(a).unwrap();
         let c = cleanup_info(a); assert_eq!((c.backups.len(), c.stashes.len()), (0, 0));
@@ -576,9 +739,9 @@ mod tests {
         Op::Branch { name: "topic".into(), from: None }.exec(b).unwrap(); commit(b, "t.txt", "t\n", "topic");
         Op::Push { branch: Some("topic".into()), force: false }.exec(b).unwrap();
         Op::Fetch(Some("origin".into())).exec(a).unwrap();
-        let s = Snap::load(a); let rb = s.refs.iter().find(|r| r.name == "origin/topic").unwrap(); assert_eq!((rb.remote.as_deref(), rb.short.as_str()), (Some("origin"), "topic"));
-        Op::Checkout { name: "origin/topic".into(), remote: true }.exec(a).unwrap(); assert_eq!(Snap::load(a).head.branch, "topic");
-        assert_eq!(Snap::load(a).head.upstream.as_deref(), Some("origin/topic"));
+        let s = Snap::load(a, &[]); let rb = s.refs.iter().find(|r| r.name == "origin/topic").unwrap(); assert_eq!((rb.remote.as_deref(), rb.short.as_str()), (Some("origin"), "topic"));
+        Op::Checkout { name: "origin/topic".into(), remote: true }.exec(a).unwrap(); assert_eq!(Snap::load(a, &[]).head.branch, "topic");
+        assert_eq!(Snap::load(a, &[]).head.upstream.as_deref(), Some("origin/topic"));
         Op::Checkout { name: "main".into(), remote: false }.exec(a).unwrap();
         Op::DeleteRemoteBranch("origin/topic".into()).exec(a).unwrap();
         assert!(Op::Fetch(Some("nope".into())).exec(a).is_err());
@@ -592,6 +755,6 @@ mod tests {
         // a branch tracking nothing but with a same-named remote branch offers to track it
         ga(a, &["branch", "--unset-upstream", "lonely"]).unwrap(); Op::Checkout { name: "lonely".into(), remote: false }.exec(a).unwrap();
         let e = Op::Pull(String::new()).exec(a).unwrap_err(); assert_eq!((e.code, e.cand.as_deref()), ("noupstream", Some("origin/lonely")));
-        Op::Pull("track".into()).exec(a).unwrap(); assert_eq!(Snap::load(a).head.upstream.as_deref(), Some("origin/lonely"));
+        Op::Pull("track".into()).exec(a).unwrap(); assert_eq!(Snap::load(a, &[]).head.upstream.as_deref(), Some("origin/lonely"));
     }
 }
