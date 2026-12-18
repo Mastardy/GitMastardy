@@ -25,15 +25,16 @@ fn icon(sz: f32) -> FontId { FontId::new(sz, egui::FontFamily::Name("icons".into
 fn disp(sz: f32) -> FontId { FontId::new(sz, egui::FontFamily::Name("display".into())) }
 fn strong(sz: f32) -> FontId { FontId::new(sz, egui::FontFamily::Name("strong".into())) }
 fn dim(c: Color32) -> Color32 { c.gamma_multiply(0.6) }
-// Segoe Fluent Icons code points
+// Phosphor icon code points (assets/phosphor.ttf, bundled so icons look the same on every OS)
 mod ic {
-    pub const UNDO: char = '\u{E7A7}'; pub const REDO: char = '\u{E7A6}'; pub const FETCH: char = '\u{E895}'; pub const PULL: char = '\u{E896}'; pub const PUSH: char = '\u{E898}';
-    pub const STASH: char = '\u{E7B8}'; pub const POP: char = '\u{E7B5}'; pub const TERM: char = '\u{E756}'; pub const CLEAN: char = '\u{EA99}'; pub const SEARCH: char = '\u{E721}';
-    pub const RELOAD: char = '\u{E72C}'; pub const GEAR: char = '\u{E713}'; pub const FOLDER: char = '\u{ED25}'; pub const ADD: char = '\u{E710}'; pub const REMOVE: char = '\u{E738}';
-    pub const CLOSE: char = '\u{E711}'; pub const CLOUD: char = '\u{E753}'; pub const TAG: char = '\u{E8EC}'; pub const PC: char = '\u{E7F8}'; pub const EYE: char = '\u{E890}';
-    pub const HIDDEN: char = '\u{ED1A}'; pub const SORT: char = '\u{E8CB}'; pub const LIST: char = '\u{E8FD}'; pub const TREE: char = '\u{E8B7}'; pub const TRASH: char = '\u{E74D}';
-    pub const CHECK: char = '\u{E73E}'; pub const COPY: char = '\u{E8C8}'; pub const BACK: char = '\u{E72B}'; pub const DOWN: char = '\u{E70D}'; pub const RIGHT: char = '\u{E76C}';
-    pub const EDIT: char = '\u{E70F}'; pub const WARN: char = '\u{E7BA}'; pub const RENAME: char = '\u{E8AB}'; pub const ZOOM_IN: char = '\u{E8A3}'; pub const ZOOM_OUT: char = '\u{E71F}';
+    pub const UNDO: char = '\u{E038}'; pub const REDO: char = '\u{E036}'; pub const FETCH: char = '\u{E1AC}'; pub const PULL: char = '\u{E20C}'; pub const PUSH: char = '\u{E4C0}';
+    pub const STASH: char = '\u{E390}'; pub const POP: char = '\u{EE54}'; pub const TERM: char = '\u{EAE8}'; pub const CLEAN: char = '\u{EC54}'; pub const SEARCH: char = '\u{E30C}';
+    pub const RELOAD: char = '\u{E094}'; pub const GEAR: char = '\u{E272}'; pub const FOLDER: char = '\u{E256}'; pub const ADD: char = '\u{E3D4}'; pub const REMOVE: char = '\u{E32A}';
+    pub const CLOSE: char = '\u{E4F6}'; pub const CLOUD: char = '\u{E1AA}'; pub const TAG: char = '\u{E478}'; pub const PC: char = '\u{E560}'; pub const EYE: char = '\u{E220}';
+    pub const HIDDEN: char = '\u{E224}'; pub const SORT: char = '\u{E444}'; pub const LIST: char = '\u{E2F0}'; pub const TREE: char = '\u{E67C}'; pub const TRASH: char = '\u{E4A6}';
+    pub const CHECK: char = '\u{E182}'; pub const COPY: char = '\u{E1CA}'; pub const BACK: char = '\u{E058}'; pub const DOWN: char = '\u{E136}'; pub const RIGHT: char = '\u{E13A}';
+    pub const EDIT: char = '\u{E3B4}'; pub const WARN: char = '\u{E4E0}'; pub const RENAME: char = '\u{E0A0}'; pub const ZOOM_IN: char = '\u{E310}'; pub const ZOOM_OUT: char = '\u{E30E}';
+    pub const UP: char = '\u{E13C}';
     pub const BRANCH: char = '\0'; // not in the font: drawn by branch_glyph
 }
 // a git branch mark: trunk, a side branch curving off it, three nodes. Fluent icons have none

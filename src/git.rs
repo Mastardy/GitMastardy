@@ -1,15 +1,25 @@
-// Backend: everything the web version's server.js does, shelling out to git.exe.
+// Backend: everything the web version's server.js does, shelling out to git.
 use std::collections::HashSet;
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use std::os::windows::process::CommandExt;
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
-const NO_WINDOW: u32 = 0x0800_0000;
+// a child process with no console window (Windows), in its own process group (Unix), so kill_tree can take down everything it starts
+pub fn hidden(c: &mut Command) -> &mut Command {
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }
+    #[cfg(unix)] { use std::os::unix::process::CommandExt; c.process_group(0); }
+    c
+}
+// git spawns helpers (ssh, remote-https), a shell runs commands: take them all down
+pub fn kill_tree(ch: &mut Child) {
+    #[cfg(windows)] let _ = hidden(&mut Command::new("taskkill")).args(["/PID", &ch.id().to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    #[cfg(unix)] let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", ch.id())]).stdout(Stdio::null()).stderr(Stdio::null()).status(); // negative pid: the whole group
+    let _ = ch.kill(); let _ = ch.wait();
+}
 
 // A failure. `code` is set when the UI can offer fixes for it (same codes as the web server).
 #[derive(Default, Clone, Debug)]
@@ -51,10 +61,6 @@ fn parse_progress(line: &str) -> Option<(String, f32, String)> {
     Some((l[..ci].trim().to_string(), pct / 100.0, l[pi + 1..].trim().trim_start_matches(',').trim().to_string())).filter(|x| !x.0.is_empty())
 }
 fn cancelled() -> GErr { ge("cancelled", "Cancelled.") }
-fn kill_tree(ch: &mut std::process::Child) { // git spawns helpers (ssh, remote-https): take them all down
-    let _ = Command::new("taskkill").args(["/PID", &ch.id().to_string(), "/T", "/F"]).creation_flags(NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    let _ = ch.kill(); let _ = ch.wait();
-}
 fn feed(line: &str, job: &Option<Arc<Job>>, acc: &mut String) { // progress lines go to the Job, everything else is kept as git's message
     match parse_progress(line) {
         Some((step, pct, detail)) => { if let Some(j) = job { j.set(|p| { p.step = step; p.pct = Some(pct); p.detail = detail; }); } }
@@ -69,8 +75,8 @@ fn exec(repo: &str, args: &[&str], input: Option<&str>) -> R<(String, String)> {
         if let Some(s) = step_for(args) { j.set(|p| { p.step = s.into(); p.pct = None; p.detail.clear(); }); }
     }
     let mut c = Command::new("git");
-    c.arg("-C").arg(repo).args(args).env("GIT_EDITOR", "true").env("GIT_TERMINAL_PROMPT", "0")
-        .creation_flags(NO_WINDOW).stdout(Stdio::piped()).stderr(Stdio::piped())
+    hidden(&mut c).arg("-C").arg(repo).args(args).env("GIT_EDITOR", "true").env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped()).stderr(Stdio::piped())
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }); // null stdin: a credential prompt fails instead of hanging
     let mut ch = c.spawn().map_err(|e| format!("cannot run git: {e}"))?;
     if let (Some(i), Some(mut si)) = (input, ch.stdin.take()) { let _ = si.write_all(i.as_bytes()); }
@@ -262,16 +268,42 @@ pub fn file_text(r: &str, file: &str, hash: Option<&str>) -> String {
     };
     if t.contains('\0') { "[binary file]".into() } else { t }
 }
-pub fn diff_text(r: &str, file: &str, hash: Option<&str>, staged: bool, untracked: bool) -> String {
-    if let Some(h) = hash { return g(r, &["show", "--format=", "--first-parent", "-U3", h, "--", file]).unwrap_or_else(|e| e.msg); }
+// `u` lines of context around each change: 3 for hunks, a huge number for the whole file
+pub fn diff_text(r: &str, file: &str, hash: Option<&str>, staged: bool, untracked: bool, u: u32) -> String {
+    let u = format!("-U{u}");
+    if let Some(h) = hash { return g(r, &["show", "--format=", "--first-parent", &u, h, "--", file]).unwrap_or_else(|e| e.msg); }
     if untracked { // git diff shows nothing for untracked files: fake an all-added diff
         let t = file_text(r, file, None);
         if t.starts_with("[binary") || t.starts_with("[file too") || t.starts_with("[not") { return t; }
         let lines: Vec<&str> = t.lines().collect();
         return format!("diff --git a/{file} b/{file}\nnew file mode 100644\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1,{} @@\n", lines.len()) + &lines.iter().map(|l| format!("+{l}\n")).collect::<String>();
     }
-    let mut a = vec!["diff"]; if staged { a.push("--cached"); } a.extend(["-U3", "--", file]);
+    let mut a = vec!["diff"]; if staged { a.push("--cached"); } a.extend([u.as_str(), "--", file]);
     g(r, &a).unwrap_or_else(|e| e.msg)
+}
+// who last touched each line; uncommitted lines come back with an all-zero hash
+#[derive(Clone, Default)]
+pub struct Blame { pub hash: String, pub author: String, pub time: i64, pub summary: String }
+pub fn blame(r: &str, file: &str, hash: Option<&str>) -> Vec<Blame> {
+    let mut a = vec!["blame", "--line-porcelain"]; if let Some(h) = hash { a.push(h); } a.extend(["--", file]);
+    let (mut v, mut cur) = (vec![], Blame::default());
+    for l in g(r, &a).unwrap_or_default().lines() {
+        if l.starts_with('\t') { v.push(std::mem::take(&mut cur)); } // the line's content ends its record
+        else if cur.hash.is_empty() { cur.hash = l.split(' ').next().unwrap_or("").into(); }
+        else if let Some(x) = l.strip_prefix("author ") { cur.author = x.into(); }
+        else if let Some(x) = l.strip_prefix("author-time ") { cur.time = x.parse().unwrap_or(0); }
+        else if let Some(x) = l.strip_prefix("summary ") { cur.summary = x.into(); }
+    }
+    v
+}
+// commits that changed a file, newest first, following renames; each with the path the file had then
+pub fn file_history(r: &str, file: &str) -> Vec<(Commit, String)> {
+    let out = g(r, &["log", "--follow", "--name-only", "--format=%x1e%H%x1f%an%x1f%aI%x1f%s", "--", file]).unwrap_or_default();
+    out.split('\x1e').filter_map(|rec| {
+        let mut ls = rec.lines(); let f: Vec<&str> = ls.next()?.split('\x1f').collect();
+        let path = ls.filter(|l| !l.is_empty()).last().unwrap_or(file).to_string();
+        (f.len() == 4).then(|| (Commit { hash: f[0].into(), author: f[1].into(), date: f[2].into(), subject: f[3].into(), ..Default::default() }, path))
+    }).collect()
 }
 pub fn op_state(r: &str) -> Option<&'static str> {
     let gd = g(r, &["rev-parse", "--absolute-git-dir"]).ok()?; let gd = Path::new(gd.trim());
@@ -657,9 +689,12 @@ mod tests {
         Op::Discard { files: vec!["a.txt".into()], staged: true }.exec(r).unwrap(); assert_eq!(read(r, "a.txt"), "1\n"); assert!(Snap::load(r, &[], 1000).status.is_empty());
         // hunk staging round trip
         w(r, "a.txt", "1\nmore\n");
-        let diff = diff_text(r, "a.txt", None, false, false); assert!(diff.contains("@@"));
+        let diff = diff_text(r, "a.txt", None, false, false, 3); assert!(diff.contains("@@"));
+        // blame: the committed line is "one", the new one is not committed yet; history lists the one commit
+        let b = blame(r, "a.txt", None); assert_eq!(b.len(), 2); assert_eq!(b[0].summary, "one"); assert!(b[1].hash.bytes().all(|c| c == b'0'));
+        let h = file_history(r, "a.txt"); assert_eq!(h.len(), 1); assert_eq!(h[0].0.subject, "one"); assert_eq!(h[0].1, "a.txt");
         Op::ApplyHunk { patch: diff, reverse: false }.exec(r).unwrap(); assert!(Snap::load(r, &[], 1000).status.iter().any(|e| e.file == "a.txt" && e.staged()));
-        let sd = diff_text(r, "a.txt", None, true, false);
+        let sd = diff_text(r, "a.txt", None, true, false, 3);
         Op::ApplyHunk { patch: sd, reverse: true }.exec(r).unwrap(); assert!(Snap::load(r, &[], 1000).status.iter().all(|e| !e.staged()));
         Op::Discard { files: vec!["a.txt".into()], staged: false }.exec(r).unwrap();
         // revert / reset

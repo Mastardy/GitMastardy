@@ -6,6 +6,10 @@ edition = "2024"
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 
+# Linux needs a window system picked explicitly (Windows and macOS have one built in)
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
+
 [profile.release]
 opt-level = "s"
 lto = true

@@ -1,0 +1,79 @@
+# Publish a GitHub release when a version tag is pushed:  git tag v0.2.0 && git push origin v0.2.0
+# Attaches a Windows exe, a macOS app (Apple Silicon + Intel in one) and a Linux binary.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write # to create the release
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive target/release/gitmastardy.exe dist/GitMastardy-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/* }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo build --release --locked --target aarch64-apple-darwin
+      - run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: Package as a universal .app
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          APP=dist/GitMastardy.app
+          mkdir -p "$APP/Contents/MacOS"
+          lipo -create -output "$APP/Contents/MacOS/gitmastardy" target/aarch64-apple-darwin/release/gitmastardy target/x86_64-apple-darwin/release/gitmastardy
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>GitMastardy</string>
+            <key>CFBundleDisplayName</key><string>GitMastardy</string>
+            <key>CFBundleIdentifier</key><string>app.gitmastardy</string>
+            <key>CFBundleExecutable</key><string>gitmastardy</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          EOF
+          # ad-hoc signature: Apple Silicon will not run an unsigned app (this is not a paid Developer ID, so Gatekeeper still asks once)
+          codesign --force --deep --sign - "$APP"
+          (cd dist && ditto -c -k --keepParent GitMastardy.app GitMastardy-macos-universal.zip && rm -rf GitMastardy.app)
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: dist/* }
+
+  linux:
+    runs-on: ubuntu-22.04 # older glibc, so the binary also runs on older distributions
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+      - run: cargo build --release --locked
+      - name: Package
+        run: mkdir dist && tar -czf dist/GitMastardy-linux-x64.tar.gz -C target/release gitmastardy
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: dist/* }
+
+  release:
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Create the release
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "GitMastardy $GITHUB_REF_NAME" --generate-notes

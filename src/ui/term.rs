@@ -1,21 +1,22 @@
-// Embedded terminal: a hidden cmd.exe in the repo folder, talking over pipes.
-// shortcut: pipes, not a ConPTY, so plain commands and git work but full-screen/interactive programs (vim, ssh password prompts) do not; upgrade to ConPTY + a VT parser if needed.
+// Embedded terminal: a hidden shell in the repo folder (cmd on Windows, $SHELL elsewhere), talking over pipes.
+// shortcut: pipes, not a pseudo-terminal, so plain commands and git work but full-screen/interactive programs (vim, ssh password prompts) do not; upgrade to ConPTY/openpty + a VT parser if needed.
 use super::*;
 use std::io::{Read, Write};
-use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
-const NO_WINDOW: u32 = 0x0800_0000;
 const MAX_LINES: usize = 5000;
+const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" }; // a \r reaching sh would become part of the command
 
 // cur: the line the shell is still writing (its prompt, while waiting); input + caret (in chars): what is being typed after it
 pub(crate) struct Term { child: Child, stdin: ChildStdin, rx: Receiver<String>, pub repo: String, lines: Vec<String>, cur: String, cr: bool, input: String, caret: usize, hist: Vec<String>, hidx: usize, focus: bool }
 
 impl Term {
     pub fn start(repo: &str, ctx: &egui::Context) -> Option<Term> {
-        // chcp 65001 first so accents in file names and commit messages come through; empty PROMPT so the output is just output
-        let mut ch = Command::new("cmd").raw_arg("/Q /D /K chcp 65001>nul").current_dir(repo).env("PROMPT", "").creation_flags(NO_WINDOW)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+        // Windows: chcp 65001 first so accents in file names and commit messages come through; empty PROMPT so the output is just output.
+        // Elsewhere a shell reading from a pipe is non-interactive and prints no prompt anyway
+        #[cfg(windows)] let mut cmd = { use std::os::windows::process::CommandExt; let mut c = Command::new("cmd"); c.raw_arg("/Q /D /K chcp 65001>nul").env("PROMPT", ""); c };
+        #[cfg(not(windows))] let mut cmd = Command::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
+        let mut ch = crate::git::hidden(&mut cmd).current_dir(repo).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
         let (tx, rx) = channel();
         let readers: [Box<dyn Read + Send>; 2] = [Box::new(ch.stdout.take()?), Box::new(ch.stderr.take()?)];
         for mut r in readers {
@@ -46,9 +47,7 @@ impl Term {
 }
 
 impl Drop for Term {
-    fn drop(&mut self) { // kill the shell and whatever it started
-        let _ = Command::new("taskkill").args(["/PID", &self.child.id().to_string(), "/T", "/F"]).creation_flags(NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
+    fn drop(&mut self) { crate::git::kill_tree(&mut self.child); } // the shell and whatever it started
 }
 
 impl App {
@@ -147,7 +146,7 @@ impl Term {
                     self.lines.push(format!("{TYPED}{}{TYPED}{line}", std::mem::take(&mut self.cur)));
                     if !line.trim().is_empty() && self.hist.last() != Some(&line) { self.hist.push(line.clone()); }
                     self.hidx = self.hist.len();
-                    let _ = write!(self.stdin, "{line}\r\n"); let _ = self.stdin.flush();
+                    let _ = write!(self.stdin, "{line}{NL}"); let _ = self.stdin.flush();
                 }
                 Key::Backspace if self.caret > 0 => { let b = at(&self.input, self.caret - 1); self.input.remove(b); self.caret -= 1; }
                 Key::Delete if self.caret < len => { let b = at(&self.input, self.caret); self.input.remove(b); }
@@ -174,7 +173,7 @@ mod key_tests {
     fn press(t: &mut Term, k: egui::Key) { t.key(egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }); }
     #[test] fn editing_and_history() {
         let ctx = egui::Context::default();
-        let Some(mut t) = Term::start(".", &ctx) else { return }; // no cmd.exe: nothing to test
+        let Some(mut t) = Term::start(".", &ctx) else { return }; // no shell: nothing to test
         t.key(egui::Event::Text("gt status".into()));
         for _ in 0..8 { press(&mut t, egui::Key::ArrowLeft); }
         t.key(egui::Event::Text("i".into()));

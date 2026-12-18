@@ -24,7 +24,13 @@ impl Default for Settings {
     fn default() -> Self { Settings { bg: Color32::from_rgb(0x25, 0x23, 0x20), panel: Color32::from_rgb(0x1f, 0x1e, 0x1b), accent: Color32::from_rgb(0xd9, 0xa6, 0x2e),
         text: Color32::from_rgb(0xe6, 0xe1, 0xd6), add: Color32::from_rgb(0x8c, 0xbf, 0x6e), del: DANGER, row: 34.0, font: 13.5, zoom: 1.0 } }
 }
-fn cfg_dir() -> PathBuf { PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("GitMastardy") }
+// where settings live: %APPDATA% on Windows, ~/Library/Application Support on macOS, $XDG_CONFIG_HOME or ~/.config elsewhere
+fn cfg_dir() -> PathBuf {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = || env("HOME").unwrap_or_default();
+    let base = if cfg!(windows) { env("APPDATA").unwrap_or_default() } else if cfg!(target_os = "macos") { home().join("Library/Application Support") } else { env("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")) };
+    base.join("GitMastardy")
+}
 fn hex(c: Color32) -> String { format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b()) }
 fn unhex(s: &str) -> Option<Color32> { let s = s.strip_prefix('#')?; let n = u32::from_str_radix(s, 16).ok()?; Some(Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)) }
 impl Settings {
@@ -46,26 +52,36 @@ impl Settings {
             hex(self.bg), hex(self.panel), hex(self.accent), hex(self.text), hex(self.add), hex(self.del), self.row, self.font, self.zoom));
     }
 }
-// Windows fonts instead of bundled ones: Segoe UI for text, Bahnschrift for titles, Cascadia Mono for code, Segoe Fluent Icons for icons.
-// shortcut: Windows-only paths; a missing file falls back to egui's built-in fonts (icons then show as boxes), add bundled fonts for other platforms
+// The system's own UI fonts for text (Segoe UI and Bahnschrift on Windows, San Francisco and Avenir on macOS, DejaVu/Noto on Linux),
+// and the bundled Phosphor icon font everywhere. A font that is missing falls back to egui's built-in ones.
+#[cfg(windows)] const FONTS: [&[&str]; 5] = [ // text, code, titles, strong, symbols
+    &["C:/Windows/Fonts/segoeui.ttf"], &["C:/Windows/Fonts/CascadiaMono.ttf", "C:/Windows/Fonts/consola.ttf"],
+    &["C:/Windows/Fonts/bahnschrift.ttf", "C:/Windows/Fonts/segoeui.ttf"], &["C:/Windows/Fonts/seguisb.ttf", "C:/Windows/Fonts/segoeui.ttf"], &["C:/Windows/Fonts/seguisym.ttf"]];
+#[cfg(target_os = "macos")] const FONTS: [&[&str]; 5] = [
+    &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"], &["/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"],
+    &["/System/Library/Fonts/Avenir Next Condensed.ttc", "/System/Library/Fonts/SFNS.ttf"], &["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/SFNS.ttf"], &["/System/Library/Fonts/Apple Symbols.ttf"]];
+#[cfg(not(any(windows, target_os = "macos")))] const FONTS: [&[&str]; 5] = [
+    &["/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"],
+    &["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"],
+    &["/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+    &["/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"],
+    &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]];
 fn load_fonts(ctx: &egui::Context) {
     use egui::FontFamily as F;
     let mut fd = egui::FontDefinitions::default();
-    let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let mut add = |key: &str, files: &[&str], fam: F, first: bool| {
-        let Some(b) = files.iter().find_map(|f| std::fs::read(format!("{win}\\Fonts\\{f}")).ok()) else { return };
+    let put = |fd: &mut egui::FontDefinitions, key: &str, b: Vec<u8>, fam: F, first: bool| {
         fd.font_data.insert(key.into(), Arc::new(egui::FontData::from_owned(b)));
         let list = fd.families.entry(fam).or_default(); if first { list.insert(0, key.into()); } else { list.push(key.into()); }
     };
-    add("segoe", &["segoeui.ttf"], F::Proportional, true);
-    add("cascadia", &["CascadiaMono.ttf", "consola.ttf"], F::Monospace, true);
-    add("symbols", &["seguisym.ttf"], F::Proportional, false);
-    add("bahn", &["bahnschrift.ttf", "segoeui.ttf"], F::Name("display".into()), true);
-    add("segoe-sb", &["seguisb.ttf", "segoeui.ttf"], F::Name("strong".into()), true);
-    add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"], F::Name("icons".into()), true);
+    let [text, mono, display, strong, symbols] = FONTS;
+    for (key, files, fam, first) in [("text", text, F::Proportional, true), ("mono", mono, F::Monospace, true), ("symbols", symbols, F::Proportional, false),
+        ("display", display, F::Name("display".into()), true), ("strong", strong, F::Name("strong".into()), true)] {
+        if let Some(b) = files.iter().find_map(|f| std::fs::read(f).ok()) { put(&mut fd, key, b, fam, first); }
+    }
+    put(&mut fd, "icons", include_bytes!("../assets/phosphor.ttf").to_vec(), F::Name("icons".into()), true); // Phosphor Icons, MIT (assets/phosphor-LICENSE.txt)
     // icon glyphs may sit inside ordinary text (a chevron in a heading), so the icon font is everyone's last fallback.
     // named families need a fallback chain too, or a missing glyph panics the text layout
-    if fd.font_data.contains_key("icons") { fd.families.entry(F::Proportional).or_default().push("icons".into()); }
+    fd.families.entry(F::Proportional).or_default().push("icons".into());
     let base = fd.families[&F::Proportional].clone();
     for n in ["display", "strong", "icons"] { fd.families.entry(F::Name(n.into())).or_default().extend(base.iter().cloned()); }
     ctx.set_fonts(fd);
@@ -168,6 +184,12 @@ mod layout_tests {
         let l = layout(&[c("F", &["M1"]), c("H", &["M1"]), c("M1", &[])], "H", true);
         assert!(l[0].before[0].is_some() && l[0].col > 0);
     }
+    #[test] fn split_pairs() {
+        // context, 2 removed then 1 added, context, 1 added alone
+        let (_, h) = parse_diff("@@ -1,4 +1,4 @@\n a\n-b\n-c\n+B\n d\n+e\n");
+        let rows = to_rows(&h, false).0;
+        assert_eq!(to_pairs(&rows), vec![(Some(0), Some(0)), (Some(1), Some(3)), (Some(2), None), (Some(4), Some(4)), (None, Some(5))]);
+    }
 }
 
 // ---------- file tree ----------
@@ -209,14 +231,51 @@ fn start_nums(h: &str) -> (i64, i64) { // "@@ -12,3 +14,4 @@" -> (12, 14)
 }
 #[derive(Clone, PartialEq)] enum Src { Unstaged, Staged, Commit(String) }
 #[derive(Clone, Copy, PartialEq)] enum Tab { Diff, File }
-struct Cur { file: String, src: Src, untracked: bool, tab: Tab, diff: String, text: String, head: String, hunks: Vec<Hunk>, rows: Vec<VRow>, maxlen: usize }
+#[derive(Clone, Copy, PartialEq)] enum DMode { Hunk, Inline, Split }
+// the working copy being edited in File view; `saved` is what is on disk
+struct Edit { buf: String, saved: String, crlf: bool }
+struct Cur {
+    file: String, src: Src, untracked: bool, tab: Tab, diff: String, text: String, head: String, hunks: Vec<Hunk>, rows: Vec<VRow>, maxlen: usize,
+    full: Vec<VRow>, pairs: Vec<(Option<usize>, Option<usize>)>, // whole file with changes inline; and side by side as (old, new) indexes into `full`
+    edit: Option<Edit>, jump: Option<usize>, at: Option<usize>, off: f32, // row to scroll to; the change last jumped to; scroll offset last frame
+}
+fn blame_key(c: &Cur) -> String { format!("{}\0{}", c.file, if let Src::Commit(h) = &c.src { h.as_str() } else { "" }) }
+fn to_rows(hunks: &[Hunk], heads: bool) -> (Vec<VRow>, usize) {
+    let (mut rows, mut maxlen) = (vec![], 0);
+    for (n, h) in hunks.iter().enumerate() {
+        if heads { rows.push(VRow::Hunk(n)); } let (mut o, mut w) = start_nums(&h.h);
+        for l in &h.lines {
+            maxlen = maxlen.max(l.chars().count()); let k = l.chars().next().unwrap_or(' ');
+            let (a, b) = match k { '+' => { w += 1; (String::new(), (w - 1).to_string()) } '-' => { o += 1; ((o - 1).to_string(), String::new()) } '\\' => (String::new(), String::new()), _ => { o += 1; w += 1; ((o - 1).to_string(), (w - 1).to_string()) } };
+            rows.push(VRow::Line { a, b, k, t: l.clone() });
+        }
+    }
+    (rows, maxlen)
+}
+// side by side: context lines face themselves, a run of removals faces the additions right after it
+fn to_pairs(rows: &[VRow]) -> Vec<(Option<usize>, Option<usize>)> {
+    let kind = |i: usize| match &rows[i] { VRow::Line { k, .. } => *k, _ => '\\' };
+    let (mut out, mut i) = (vec![], 0);
+    while i < rows.len() {
+        match kind(i) {
+            '-' | '+' => {
+                let mut dels = vec![]; while i < rows.len() && kind(i) == '-' { dels.push(i); i += 1; }
+                let mut adds = vec![]; while i < rows.len() && kind(i) == '+' { adds.push(i); i += 1; }
+                for j in 0..dels.len().max(adds.len()) { out.push((dels.get(j).copied(), adds.get(j).copied())); }
+            }
+            '\\' => i += 1,
+            _ => { out.push((Some(i), Some(i))); i += 1; }
+        }
+    }
+    out
+}
 
 // ---------- popups ----------
 enum B { P(String), Li(String), Pre(String), Weak(String) }
 #[derive(Clone, Copy, PartialEq)] enum St { Norm, Pri, Danger }
 struct Btn { key: &'static str, label: String, st: St }
 #[derive(Clone)] enum NameKind { Branch(Option<String>), Tag(String), Rename(String) }
-enum PK { Info, Confirm(&'static str, Op), Name(NameKind), Diverged, NoUpstream, Rejected(bool), ReallyForce, Conflict, UnrelatedMerge(String), Unmerged(String), InProgress, Tracked(Vec<String>), Cleanup, CleanupSure(String), OpenPath }
+enum PK { Info, Confirm(&'static str, Op), Name(NameKind), Diverged, NoUpstream, Rejected(bool), ReallyForce, Conflict, UnrelatedMerge(String), Unmerged(String), InProgress, Tracked(Vec<String>), Cleanup, CleanupSure(String), OpenPath, Unsaved(Box<Act>) }
 struct Popup { title: String, err: bool, body: Vec<B>, input: Option<String>, btns: Vec<Btn>, kind: PK }
 fn btn(key: &'static str, label: impl Into<String>, st: St) -> Btn { Btn { key, label: label.into(), st } }
 fn confirm(title: &str, body: Vec<B>, label: &str, name: &'static str, op: Op) -> Popup {
@@ -229,8 +288,9 @@ enum Act {
     Dir(String), Sec(String), Reveal(String), Cleanup, CloseFile, Tab(Tab), Hunk(usize), Reload,
     OpenRepo(String), NewTab, SwitchTab(usize), CloseTab(usize), ToggleHide(String), ShowAll, Undo, Redo,
     SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, LoadMore, AllFiles(bool), AskOpen, Terminal,
+    DiffMode(DMode), Blame(bool), History(bool), EditWorking, Save,
 }
-enum Msg { Snap(String, Snap), Done(String, &'static str, R, Snap), Cleanup(String, CleanupInfo) }
+enum Msg { Snap(String, Snap), Done(String, &'static str, R, Snap), Cleanup(String, CleanupInfo), Blame(String, String, Vec<Blame>), Hist(String, String, Vec<(Commit, String)>) }
 struct Toast { msg: String, err: bool, at: Instant }
 
 // ---------- per-repository state (one per tab) ----------
@@ -241,11 +301,12 @@ struct RepoState {
     scroll_to: Option<usize>, collapsed: HashSet<String>, hidden: HashSet<String>, undo: Vec<Pos>, redo: Vec<Pos>, pending: Option<Pos>, skip_record: bool,
     search: Search, all_files: bool, filter: String,
     limit: usize, loading: bool, // history is loaded in pages: `limit` commits so far, `loading` while the next page is on its way
+    blame: Option<(String, Vec<Blame>)>, hist: Option<(String, Vec<(Commit, String)>)>, // keyed by blame_key / the file the history was opened on
 }
 impl RepoState {
     fn new(repo: String) -> Self {
         RepoState { limit: PAGE, loading: false, repo, snap: Snap::default(), lanes: vec![], gw: 40.0, sel: None, files: vec![], details: None, cur: None, msg: String::new(), desc: String::new(), amend: false, scroll_to: None,
-            collapsed: HashSet::new(), hidden: HashSet::new(), undo: vec![], redo: vec![], pending: None, skip_record: false, search: Search::default(), all_files: false, filter: String::new() }
+            collapsed: HashSet::new(), hidden: HashSet::new(), undo: vec![], redo: vec![], pending: None, skip_record: false, search: Search::default(), all_files: false, filter: String::new(), blame: None, hist: None }
     }
     fn pos(&self) -> Pos { let h = &self.snap.head; Pos { branch: if h.branch.starts_with('(') { None } else { Some(h.branch.clone()) }, hash: h.oid.clone() } }
 }
@@ -255,6 +316,7 @@ struct App {
     popup: Option<Popup>, toasts: Vec<Toast>, busy: Option<&'static str>, tx: Sender<Msg>, rx: Receiver<Msg>,
     settings: Settings, show_settings: bool, open_secs: HashSet<String>, ctx: egui::Context, last_ignore: Vec<String>,
     job: Option<Arc<Job>>, busy_net: bool, cancelling: bool, path_mode: bool, sort_desc: bool, split: f32, gw_user: f32, term: Option<ui::term::Term>,
+    dmode: DMode, blame_on: bool, hist_on: bool,
 }
 
 fn menu_item(ui: &mut egui::Ui, label: impl Into<String>, on: bool, danger: bool) -> bool {
@@ -285,7 +347,7 @@ impl App {
         let t = states[act].take().unwrap();
         let (tx, rx) = channel();
         let a = App { t, parked: states, act, recent, popup: None, toasts: vec![], busy: None, tx, rx, settings, show_settings: false,
-            open_secs: ["LOCAL", "REMOTE", "STASHES", "SUBMODULES"].iter().map(|s| s.to_string()).collect(), ctx: ctx.clone(), last_ignore: vec![], job: None, busy_net: false, cancelling: false, path_mode: true, sort_desc: false, split: 0.5, gw_user: 0.0, term: None };
+            open_secs: ["LOCAL", "REMOTE", "STASHES", "SUBMODULES"].iter().map(|s| s.to_string()).collect(), ctx: ctx.clone(), last_ignore: vec![], job: None, busy_net: false, cancelling: false, path_mode: true, sort_desc: false, split: 0.5, gw_user: 0.0, term: None, dmode: DMode::Hunk, blame_on: false, hist_on: false };
         a.spawn_load(); a
     }
     // ----- tabs -----
@@ -328,6 +390,26 @@ impl App {
         let (tx, repo, hidden, ctx, limit) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone(), self.t.limit);
         std::thread::spawn(move || { let res = with_job(job, || op.exec(&repo)); let snap = Snap::load(&repo, &hidden, limit); let _ = tx.send(Msg::Done(repo, name, res, snap)); ctx.request_repaint(); });
     }
+    // blame and file history can take a while on big repos: load them off the UI thread, keep showing the old data meanwhile
+    fn spawn_blame(&self) {
+        let Some(c) = &self.t.cur else { return }; let hash = if let Src::Commit(h) = &c.src { Some(h.clone()) } else { None };
+        let (tx, repo, ctx, file, key) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone(), c.file.clone(), blame_key(c));
+        std::thread::spawn(move || { let b = blame(&repo, &file, hash.as_deref()); let _ = tx.send(Msg::Blame(repo, key, b)); ctx.request_repaint(); });
+    }
+    fn spawn_hist(&self, file: String) {
+        let (tx, repo, ctx) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone());
+        std::thread::spawn(move || { let h = file_history(&repo, &file); let _ = tx.send(Msg::Hist(repo, file, h)); ctx.request_repaint(); });
+    }
+    fn dirty(&self) -> bool { self.t.cur.as_ref().and_then(|c| c.edit.as_ref()).map_or(false, |e| e.buf != e.saved) }
+    // write the edit buffer to disk; false (and an error shown) if that failed, so nothing is closed on top of it
+    fn save_file(&mut self) -> bool {
+        let Some(c) = &mut self.t.cur else { return false }; let Some(e) = &mut c.edit else { return false };
+        let out = if e.crlf { e.buf.replace('\n', "\r\n") } else { e.buf.clone() };
+        match std::fs::write(std::path::Path::new(&self.t.repo).join(&c.file), out) {
+            Ok(()) => { e.saved = e.buf.clone(); let f = c.file.clone(); self.toast(format!("Saved {f}"), false); self.spawn_load(); true }
+            Err(err) => { let f = c.file.clone(); self.popup = Some(info("Could not save", vec![B::P(format!("Could not write {f}: {err}. Check that the file is not read-only or open elsewhere, then save again."))], true)); false }
+        }
+    }
     fn spawn_cleanup(&self) {
         let (tx, repo, ctx) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone());
         std::thread::spawn(move || { let c = cleanup_info(&repo); let _ = tx.send(Msg::Cleanup(repo, c)); ctx.request_repaint(); });
@@ -355,6 +437,8 @@ impl App {
                     }
                 }
                 Msg::Cleanup(repo, c) => if repo == self.t.repo { self.cleanup_popup(c); },
+                Msg::Blame(repo, key, b) => if repo == self.t.repo { self.t.blame = Some((key, b)); },
+                Msg::Hist(repo, file, h) => if repo == self.t.repo { self.t.hist = Some((file, h)); },
             }
         }
     }
@@ -370,8 +454,13 @@ impl App {
         self.refresh_search();
         if let Some(c) = &self.t.cur { // keep the viewer open if the file is still where it was
             let st = &self.t.snap.status;
-            let alive = match &c.src { Src::Unstaged => st.iter().any(|e| e.file == c.file && e.unstaged()), Src::Staged => st.iter().any(|e| e.file == c.file && e.staged()), Src::Commit(_) => self.t.sel.is_some() };
-            if alive { let (f, s, u, tb) = (c.file.clone(), c.src.clone(), c.untracked, c.tab); self.open_file(f, s, u, Some(tb)); } else { self.t.cur = None; }
+            // a file being edited stays open even with no changes left; a commit's file stays until the selection changes (select() closes it)
+            let alive = match &c.src { Src::Unstaged => c.edit.is_some() || st.iter().any(|e| e.file == c.file && e.unstaged()), Src::Staged => st.iter().any(|e| e.file == c.file && e.staged()), Src::Commit(_) => true };
+            if alive {
+                let (f, s, u, tb) = (c.file.clone(), c.src.clone(), c.untracked, c.tab); let keep = if self.dirty() { self.t.cur.take().and_then(|c| c.edit) } else { None };
+                self.open_file(f, s, u, Some(tb));
+                if let (Some(k), Some(c)) = (keep, &mut self.t.cur) { c.edit = Some(k); } // never drop unsaved typing on a refresh
+            } else { self.t.cur = None; }
         }
     }
     fn reload_files(&mut self) {
@@ -388,18 +477,16 @@ impl App {
     fn select(&mut self, h: Option<String>) { self.t.sel = h; self.t.cur = None; self.reload_files(); }
     fn open_file(&mut self, file: String, src: Src, untracked: bool, tab: Option<Tab>) {
         let repo = &self.t.repo; let hash = if let Src::Commit(h) = &src { Some(h.as_str()) } else { None };
-        let diff = diff_text(repo, &file, hash, src == Src::Staged, untracked); let text = file_text(repo, &file, hash);
-        let (head, hunks) = parse_diff(&diff); let mut rows = vec![]; let mut maxlen = 0;
-        for (n, h) in hunks.iter().enumerate() {
-            rows.push(VRow::Hunk(n)); let (mut o, mut w) = start_nums(&h.h);
-            for l in &h.lines {
-                maxlen = maxlen.max(l.chars().count()); let k = l.chars().next().unwrap_or(' ');
-                let (a, b) = match k { '+' => { w += 1; (String::new(), (w - 1).to_string()) } '-' => { o += 1; ((o - 1).to_string(), String::new()) } '\\' => (String::new(), String::new()), _ => { o += 1; w += 1; ((o - 1).to_string(), (w - 1).to_string()) } };
-                rows.push(VRow::Line { a, b, k, t: l.clone() });
-            }
-        }
+        let diff = diff_text(repo, &file, hash, src == Src::Staged, untracked, 3); let text = file_text(repo, &file, hash);
+        let (head, hunks) = parse_diff(&diff); let (rows, mut maxlen) = to_rows(&hunks, true);
+        let full = to_rows(&parse_diff(&diff_text(repo, &file, hash, src == Src::Staged, untracked, 1_000_000)).1, false).0; let pairs = to_pairs(&full);
         maxlen = maxlen.max(text.lines().map(|l| l.chars().count()).max().unwrap_or(0));
-        self.t.cur = Some(Cur { file, src, untracked, tab: tab.unwrap_or(Tab::Diff), diff, text, head, hunks, rows, maxlen });
+        // only the working copy is editable, and only real UTF-8 text: saving a lossy decode would corrupt the file
+        let path = std::path::Path::new(repo).join(&file);
+        let edit = (src == Src::Unstaged).then(|| std::fs::read(&path).ok()).flatten().filter(|b| b.len() <= 2 * 1024 * 1024 && !b.contains(&0))
+            .and_then(|b| String::from_utf8(b).ok()).map(|t| { let crlf = t.contains("\r\n") && t.matches("\r\n").count() == t.matches('\n').count(); /* mixed endings stay as they are */ let t = if crlf { t.replace("\r\n", "\n") } else { t }; Edit { buf: t.clone(), saved: t, crlf } });
+        self.t.cur = Some(Cur { file, src, untracked, tab: tab.unwrap_or(Tab::Diff), diff, text, head, hunks, rows, maxlen, full, pairs, edit, jump: None, at: None, off: 0.0 });
+        if self.blame_on { self.spawn_blame(); }
     }
     fn refresh_search(&mut self) {
         let q = self.t.search.text.to_lowercase();
@@ -494,14 +581,35 @@ impl App {
                 self.popup = Some(Popup { title: "Are you sure?".into(), err: false, input: None, kind: PK::CleanupSure(k.into()), body: vec![B::P(warn.into())], btns: vec![btn("go", "Yes, clean up", St::Danger), btn("", "Cancel", St::Norm)] });
             }
             (PK::CleanupSure(k), "go") => repo_op(self, "Cleanup", Op::Cleanup(k)),
+            (PK::Unsaved(a), "save") => if self.save_file() { self.apply(*a) },
+            (PK::Unsaved(a), "discard") => { if let Some(e) = self.t.cur.as_mut().and_then(|c| c.edit.as_mut()) { e.buf = e.saved.clone(); } self.apply(*a) }
             _ => {}
         }
     }
 
     fn apply(&mut self, a: Act) {
+        // anything that would replace or close the file being edited asks first
+        if self.dirty() && matches!(a, Act::CloseFile | Act::OpenFile(..) | Act::Select(_) | Act::Reveal(_) | Act::SearchStep(_) | Act::EditWorking) {
+            let f = self.t.cur.as_ref().map_or(String::new(), |c| c.file.clone());
+            self.popup = Some(Popup { title: "Unsaved changes".into(), err: false, input: None, body: vec![B::P(format!("Save your changes to {f} before leaving it?"))],
+                btns: vec![btn("save", "Save", St::Pri), btn("discard", "Discard changes", St::Danger), btn("", "Cancel", St::Norm)], kind: PK::Unsaved(Box::new(a)) });
+            return;
+        }
         match a {
+            Act::DiffMode(m) => { self.dmode = m; if let Some(c) = &mut self.t.cur { c.tab = Tab::Diff; c.jump = Some(0); } }
+            Act::Blame(on) => { self.blame_on = on; if on { if let Some(c) = &mut self.t.cur { c.tab = Tab::File; } self.spawn_blame(); } }
+            Act::History(on) => { self.hist_on = on; self.t.hist = None; if on { if let Some(c) = &self.t.cur { self.spawn_hist(c.file.clone()); } } }
+            Act::EditWorking => if let Some(c) = &self.t.cur {
+                let (f, u) = (c.file.clone(), self.t.snap.status.iter().any(|e| e.file == c.file && e.untracked()));
+                self.open_file(f, Src::Unstaged, u, Some(Tab::File));
+            },
+            Act::Save => { self.save_file(); }
             Act::Select(h) => self.select(h),
-            Act::OpenFile(f, s, u) => { let t = self.t.cur.as_ref().map(|c| c.tab); self.open_file(f, s, u, t) }
+            Act::OpenFile(f, s, u) => {
+                // a file outside the history being shown (not one of its older paths) gets its own history
+                if self.hist_on && !self.t.hist.as_ref().map_or(false, |(root, h)| *root == f || h.iter().any(|x| x.1 == f)) { self.t.hist = None; self.spawn_hist(f.clone()); }
+                let t = self.t.cur.as_ref().map(|c| c.tab); self.open_file(f, s, u, t)
+            }
             Act::Run(n, op) => { if let Op::Ignore { patterns, .. } = &op { self.last_ignore = patterns.clone(); } self.run(n, op) }
             Act::Popup(p) => self.popup = Some(p),
             Act::Name(k) => {

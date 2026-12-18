@@ -63,7 +63,7 @@ impl App {
                 if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { acts.push(Act::SearchStep(if shift { -1 } else { 1 })); }
                 let n = self.t.search.matches.len();
                 ui.label(RichText::new(if self.t.search.text.is_empty() { String::new() } else if n == 0 { "no matches".into() } else { format!("{}/{}", self.t.search.idx + 1, n) }).weak());
-                if icon_btn(ui, '\u{E70E}', "Previous match (Shift+Enter)", true) { acts.push(Act::SearchStep(-1)); }
+                if icon_btn(ui, ic::UP, "Previous match (Shift+Enter)", true) { acts.push(Act::SearchStep(-1)); }
                 if icon_btn(ui, ic::DOWN, "Next match (Enter)", true) { acts.push(Act::SearchStep(1)); }
                 if icon_btn(ui, ic::CLOSE, "Close search (Esc)", true) || esc { acts.push(Act::SearchClose); }
             });
@@ -99,6 +99,15 @@ impl App {
         let sr = ui.interact(handle, ui.id().with("refsplit"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
         if sr.dragged() { self.gw_user = (self.gwv() + sr.drag_delta().x).clamp(LANE_W, self.t.gw.max(LANE_W)); }
         let hot = sr.hovered() || sr.dragged();
+        // lanes are hidden past the bar: darken the graph towards it so the cut reads as content going under
+        let cut = ui.ctx().animate_bool_responsive(ui.scope_id().with("refsplit_cut"), self.gwv() + 0.5 < self.t.gw);
+        if cut > 0.0 {
+            let (r, c) = (Rect::from_min_max(Pos2::new(sx - 18.0, hr.bottom()), Pos2::new(sx, handle.bottom())), Color32::from_black_alpha((150.0 * cut) as u8));
+            let mut m = egui::Mesh::default();
+            for (p, col) in [(r.left_top(), Color32::TRANSPARENT), (r.right_top(), c), (r.right_bottom(), c), (r.left_bottom(), Color32::TRANSPARENT)] { m.colored_vertex(p, col); }
+            m.add_triangle(0, 1, 2); m.add_triangle(0, 2, 3);
+            ui.painter().add(m);
+        }
         // a hairline marks the column edge; it brightens while it can be dragged
         let line = Rect::from_min_max(Pos2::new(sx - if hot { 1.0 } else { 0.5 }, hr.top()), Pos2::new(sx + if hot { 1.0 } else { 0.5 }, handle.bottom()));
         ui.painter().rect_filled(line, 0.0, if hot { self.settings.accent } else { LINE });

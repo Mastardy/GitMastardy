@@ -1,1 +1,5 @@
 /target
+# local Windows build helpers, kept out of the repo
+/build.bat
+/Build-Debug.bat
+/Build-Release.bat
