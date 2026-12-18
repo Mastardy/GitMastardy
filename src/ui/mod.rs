@@ -34,7 +34,7 @@ mod ic {
     pub const HIDDEN: char = '\u{E224}'; pub const SORT: char = '\u{E444}'; pub const LIST: char = '\u{E2F0}'; pub const TREE: char = '\u{E67C}'; pub const TRASH: char = '\u{E4A6}';
     pub const CHECK: char = '\u{E182}'; pub const COPY: char = '\u{E1CA}'; pub const BACK: char = '\u{E058}'; pub const DOWN: char = '\u{E136}'; pub const RIGHT: char = '\u{E13A}';
     pub const EDIT: char = '\u{E3B4}'; pub const WARN: char = '\u{E4E0}'; pub const RENAME: char = '\u{E0A0}'; pub const ZOOM_IN: char = '\u{E310}'; pub const ZOOM_OUT: char = '\u{E30E}';
-    pub const UP: char = '\u{E13C}'; pub const SPLIT: char = '\u{E870}'; pub const INLINE: char = '\u{E484}'; pub const HUNK: char = '\u{E3D8}';
+    pub const UP: char = '\u{E13C}'; pub const SPLIT: char = '\u{E870}'; pub const INLINE: char = '\u{E484}'; pub const HUNK: char = '\u{E3D8}'; pub const WRAP: char = '\u{E07E}';
     pub const BRANCH: char = '\0'; // not in the font: drawn by branch_glyph
 }
 // a git branch mark: trunk, a side branch curving off it, three nodes. Fluent icons have none

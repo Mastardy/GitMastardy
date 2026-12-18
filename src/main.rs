@@ -78,9 +78,11 @@ fn load_fonts(ctx: &egui::Context) {
         if let Some(b) = files.iter().find_map(|f| std::fs::read(f).ok()) { put(&mut fd, key, b, fam, first); }
     }
     put(&mut fd, "icons", include_bytes!("../assets/phosphor.ttf").to_vec(), F::Name("icons".into()), true); // Phosphor Icons, MIT (assets/phosphor-LICENSE.txt)
-    // icon glyphs may sit inside ordinary text (a chevron in a heading), so the icon font is everyone's last fallback.
+    // icon glyphs may sit inside ordinary text (a chevron in a heading), so the icon font is everyone's fallback.
+    // Second, right after the text font: Segoe UI Symbol has its own glyphs at the same private-use code points.
+    // Not first: Phosphor also maps ASCII letters (ligatures), which must stay in the text font.
     // named families need a fallback chain too, or a missing glyph panics the text layout
-    fd.families.entry(F::Proportional).or_default().push("icons".into());
+    let prop = fd.families.entry(F::Proportional).or_default(); prop.insert(1.min(prop.len()), "icons".into());
     let base = fd.families[&F::Proportional].clone();
     for n in ["display", "strong", "icons"] { fd.families.entry(F::Name(n.into())).or_default().extend(base.iter().cloned()); }
     ctx.set_fonts(fd);
@@ -182,6 +184,13 @@ mod layout_tests {
         // with WIP, lane 0 is drawn from the top down to HEAD even though F is newer
         let l = layout(&[c("F", &["M1"]), c("H", &["M1"]), c("M1", &[])], "H", true);
         assert!(l[0].before[0].is_some() && l[0].col > 0);
+    }
+    #[test] fn typed_paths() {
+        let h = Some("/Users/me");
+        assert_eq!(typed_path("  \"/a/b\" ", h), "/a/b");
+        assert_eq!(typed_path("~/code/x", h), "/Users/me/code/x"); assert_eq!(typed_path("~", h), "/Users/me");
+        assert_eq!(typed_path("~other/x", h), "~other/x"); assert_eq!(typed_path("~/x", None), "~/x");
+        if !cfg!(windows) { assert_eq!(typed_path("/Users/me/My\\ Repo", h), "/Users/me/My Repo"); }
     }
     #[test] fn split_pairs() {
         // context, 2 removed then 1 added, context, 1 added alone
@@ -286,8 +295,8 @@ enum Act {
     Select(Option<String>), OpenFile(String, Src, bool), Run(&'static str, Op), Popup(Popup), Name(NameKind), Copy(String),
     Dir(String), Sec(String), Reveal(String), Cleanup, CloseFile, Tab(Tab), Hunk(usize), Reload,
     OpenRepo(String), NewTab, SwitchTab(usize), CloseTab(usize), ToggleHide(String), ShowAll, Undo, Redo,
-    SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, AllFiles(bool), AskOpen, Terminal,
-    DiffMode(DMode), Blame(bool), History(bool), EditWorking, Save,
+    SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, AllFiles(bool), AskOpen, AskPath, Terminal,
+    DiffMode(DMode), Blame(bool), History(bool), Wrap(bool), EditWorking, Save,
 }
 enum Msg { Snap(String, Snap), Done(String, &'static str, R, Snap), Cleanup(String, CleanupInfo), Blame(String, String, Vec<Blame>), Hist(String, String, Vec<(Commit, String)>) }
 struct Toast { msg: String, err: bool, at: Instant }
@@ -314,7 +323,7 @@ struct App {
     popup: Option<Popup>, toasts: Vec<Toast>, busy: Option<&'static str>, tx: Sender<Msg>, rx: Receiver<Msg>,
     settings: Settings, show_settings: bool, open_secs: HashSet<String>, ctx: egui::Context, last_ignore: Vec<String>,
     job: Option<Arc<Job>>, busy_net: bool, cancelling: bool, path_mode: bool, sort_desc: bool, split: f32, gw_user: f32, term: Option<ui::term::Term>,
-    dmode: DMode, blame_on: bool, hist_on: bool,
+    dmode: DMode, blame_on: bool, hist_on: bool, wrap: bool, // wrap: long lines in the file and diff views wrap instead of scrolling sideways
 }
 
 fn menu_item(ui: &mut egui::Ui, label: impl Into<String>, on: bool, danger: bool) -> bool {
@@ -327,6 +336,12 @@ fn plain_hint(m: &str) -> &'static str {
     else if m.contains("Could not resolve host") || m.contains("unable to access") { "The remote could not be reached. Check your network connection and the remote URL." } else { "" }
 }
 fn cap(s: &str) -> String { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }
+// a path as people type or paste it: quotes, "~/" for home, and "\ " from dragging a folder into a macOS/Linux terminal
+fn typed_path(p: &str, home: Option<&str>) -> String {
+    let p = p.trim().trim_matches(['"', '\'']);
+    let p = if cfg!(windows) { p.to_string() } else { p.replace("\\ ", " ") };
+    match (p.strip_prefix('~'), home) { (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => format!("{h}{rest}"), _ => p }
+}
 fn repo_name(p: &str) -> String { if p.is_empty() { "New tab".into() } else { p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(p).to_string() } }
 
 impl App {
@@ -345,7 +360,7 @@ impl App {
         let t = states[act].take().unwrap();
         let (tx, rx) = channel();
         let a = App { t, parked: states, act, recent, popup: None, toasts: vec![], busy: None, tx, rx, settings, show_settings: false,
-            open_secs: ["LOCAL", "REMOTE", "STASHES", "SUBMODULES"].iter().map(|s| s.to_string()).collect(), ctx: ctx.clone(), last_ignore: vec![], job: None, busy_net: false, cancelling: false, path_mode: true, sort_desc: false, split: 0.5, gw_user: 0.0, term: None, dmode: DMode::Hunk, blame_on: false, hist_on: false };
+            open_secs: ["LOCAL", "REMOTE", "STASHES", "SUBMODULES"].iter().map(|s| s.to_string()).collect(), ctx: ctx.clone(), last_ignore: vec![], job: None, busy_net: false, cancelling: false, path_mode: true, sort_desc: false, split: 0.5, gw_user: 0.0, term: None, dmode: DMode::Hunk, blame_on: false, hist_on: false, wrap: true };
         a.spawn_load(); a
     }
     // ----- tabs -----
@@ -367,8 +382,11 @@ impl App {
         self.save_tabs(); self.spawn_load();
     }
     fn open_repo(&mut self, path: String) {
-        let path = path.trim().trim_matches('"').to_string(); if path.is_empty() { return; }
-        if !std::path::Path::new(&path).exists() { self.popup = Some(info("Cannot open", vec![B::P(format!("{path} does not exist."))], true)); return; }
+        let path = typed_path(&path, std::env::var("HOME").ok().as_deref()); if path.is_empty() { return; }
+        if !std::path::Path::new(&path).exists() { self.popup = Some(info("Cannot open", vec![B::P(format!("{path} does not exist. Check the path, or choose the folder with Open repository."))], true)); return; }
+        // a folder inside a repo opens the whole repo: git reports file paths from its top folder, so everything else expects that as the working dir
+        let canon = |p: &str| std::fs::canonicalize(p).ok();
+        let path = match g(&path, &["rev-parse", "--show-toplevel"]) { Ok(top) if canon(top.trim()) != canon(&path) => top.trim().to_string(), _ => path };
         self.t = RepoState::new(path.clone());
         self.recent.retain(|r| *r != path); self.recent.insert(0, path); self.recent.truncate(15);
         let _ = std::fs::create_dir_all(cfg_dir()); let _ = std::fs::write(cfg_dir().join("recent.txt"), self.recent.join("\n"));
@@ -596,6 +614,7 @@ impl App {
         match a {
             Act::DiffMode(m) => { self.dmode = m; if let Some(c) = &mut self.t.cur { c.tab = Tab::Diff; c.jump = Some(0); } }
             Act::Blame(on) => { self.blame_on = on; if on { if let Some(c) = &mut self.t.cur { c.tab = Tab::File; } self.spawn_blame(); } }
+            Act::Wrap(on) => self.wrap = on,
             Act::History(on) => { self.hist_on = on; self.t.hist = None; if on { if let Some(c) = &self.t.cur { self.spawn_hist(c.file.clone()); } } }
             Act::EditWorking => if let Some(c) = &self.t.cur {
                 let (f, u) = (c.file.clone(), self.t.snap.status.iter().any(|e| e.file == c.file && e.untracked()));
@@ -622,7 +641,9 @@ impl App {
                 };
                 self.popup = Some(Popup { title: title.into(), err: false, body: vec![B::P(text)], input: Some(val), btns: vec![btn("ok", go, St::Pri), btn("", "Cancel", St::Norm)], kind: PK::Name(k) });
             }
-            Act::AskOpen => self.popup = Some(Popup { title: "Open repository".into(), err: false, body: vec![B::P("Path to a git repository:".into())], input: Some(String::new()), btns: vec![btn("ok", "Open", St::Pri), btn("", "Cancel", St::Norm)], kind: PK::OpenPath }),
+            // the system folder picker; it is modal, so blocking this frame until it closes is what the user expects
+            Act::AskOpen => if let Some(d) = rfd::FileDialog::new().set_title("Open repository").pick_folder() { self.open_repo(d.to_string_lossy().into_owned()); },
+            Act::AskPath => self.popup = Some(Popup { title: "Open repository".into(), err: false, body: vec![B::P("Path to a git repository:".into())], input: Some(String::new()), btns: vec![btn("ok", "Open", St::Pri), btn("", "Cancel", St::Norm)], kind: PK::OpenPath }),
             Act::Copy(t) => { self.ctx.copy_text(t.clone()); self.toast(format!("Copied: {t}"), false); }
             Act::Dir(k) => { if !self.t.collapsed.remove(&k) { self.t.collapsed.insert(k); } }
             Act::Sec(k) => { if !self.open_secs.remove(&k) { self.open_secs.insert(k); } }

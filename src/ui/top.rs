@@ -58,7 +58,7 @@ impl App {
                     label_menu(ui, RichText::new(repo_name(&self.t.repo)).font(disp(T_H + 2.0)), dimc, |ui| {
                         for r in self.recent.clone() { if menu_item(ui, &r, true, false) { acts.push(Act::OpenRepo(r)); } }
                         if !self.recent.is_empty() { ui.separator(); }
-                        if menu_item(ui, "Open path...", true, false) { acts.push(Act::AskOpen); }
+                        if menu_item(ui, "Open path...", true, false) { acts.push(Act::AskPath); }
                     });
                 });
                 if !self.t.repo.is_empty() {

@@ -47,7 +47,8 @@ impl App {
     // branch/tag column: fixed share of the window, so the commit dots never move
     fn ref_width(&self, w: f32) -> f32 { (w * 0.17).clamp(140.0, 230.0) }
     // how much of the lane area is visible: the draggable bar moves this, lanes past it are hidden
-    fn gwv(&self) -> f32 { if self.gw_user > 0.0 { self.gw_user.clamp(LANE_W, self.t.gw.max(LANE_W)) } else { self.t.gw } }
+    // by default at most 10 lanes show, so a repo with many branches still leaves room for the commit messages
+    fn gwv(&self) -> f32 { if self.gw_user > 0.0 { self.gw_user.clamp(LANE_W, self.t.gw.max(LANE_W)) } else { self.t.gw.min(LANE_W * 10.0 + 14.0) } }
 
     pub(super) fn graph(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let row_h = self.settings.row;
@@ -178,23 +179,34 @@ impl App {
         }
         // chips: short ones keep their natural size, only the long ones are squeezed (and shortened in the middle) until everything fits
         let mut chips: Vec<(String, Vec<char>, Color32, Color32)> = vec![];
+        let mut names: Vec<String> = vec![]; // the same labels in plain text (the chips use icon glyphs), for the "+N" tooltip
         for (name, local, head, remote_kinds) in groups {
             let mut icons: Vec<char> = if local { vec!['l'] } else { vec![] }; icons.extend(remote_kinds);
             // every chip wears its lane colour: deeper for local branches, fainter for remote-only ones; the checked-out one is mustard with a tick
             let (bg, fg) = if head { (self.settings.accent, INK) } else if local { (lc.gamma_multiply(0.5), self.settings.text) } else { (lc.gamma_multiply(0.25), lc) };
+            names.push(if head { format!("{name} (checked out)") } else if local { name.clone() } else { format!("{name} (remote only)") });
             chips.push((if head { format!("{} {name}", ic::CHECK) } else { name }, icons, bg, fg));
         }
-        if stash { chips.push((format!("{} stash", ic::STASH), vec![], ORANGE.gamma_multiply(0.25), ORANGE)); }
-        for t in tags { chips.push((format!("{} {t}", ic::TAG), vec![], lc.gamma_multiply(0.25), self.settings.text)); }
+        if stash { names.push("stash".into()); chips.push((format!("{} stash", ic::STASH), vec![], ORANGE.gamma_multiply(0.25), ORANGE)); }
+        for t in tags { names.push(format!("tag {t}")); chips.push((format!("{} {t}", ic::TAG), vec![], lc.gamma_multiply(0.25), self.settings.text)); }
         let end = rect.left() + refw - 16.0;
         let nat: Vec<f32> = chips.iter().map(|c| p.layout_no_wrap(c.0.clone(), FontId::proportional(T_S), c.3).size().x + 12.0 + c.1.len() as f32 * ICON_W).collect();
         let (mut room, mut cap) = (end - lx - 5.0 * chips.len().saturating_sub(1) as f32, f32::MAX);
         let mut sorted = nat.clone(); sorted.sort_by(|a, b| a.total_cmp(b));
         for (i, w) in sorted.iter().enumerate() { let share = room / (sorted.len() - i) as f32; if *w <= share { room -= w; } else { cap = share; break; } }
-        for ((text, icons, bg, fg), w) in chips.into_iter().zip(nat) {
-            match branch_pill(&p, lx, ym, &text, &icons, bg, fg, lx + w.min(cap)) { Some(w) => lx += w + 5.0, None => hidden_n += 1 }
+        // a chip is never squeezed below 100pt: with too many, the first ones show and the rest fold into "+N" (which keeps 30pt for itself)
+        let (cap, n) = (cap.max(100.0), chips.len());
+        for (i, ((text, icons, bg, fg), w)) in chips.into_iter().zip(nat).enumerate() {
+            let limit = (lx + w.min(cap)).min(if i + 1 < n { end - 30.0 } else { end });
+            if hidden_n > 0 { hidden_n += 1; continue; } // once one is folded, fold the rest too, so the order stays readable
+            match branch_pill(&p, lx, ym, &text, &icons, bg, fg, limit) { Some(w) => lx += w + 5.0, None => hidden_n += 1 }
         }
-        if hidden_n > 0 { p.text(Pos2::new(lx + 2.0, ym), Align2::LEFT_CENTER, format!("+{hidden_n}"), FontId::proportional(T_S), dim(self.settings.text)); lx += 28.0; }
+        if hidden_n > 0 {
+            let r = p.text(Pos2::new(lx + 2.0, ym), Align2::LEFT_CENTER, format!("+{hidden_n}"), FontId::proportional(T_S), dim(self.settings.text));
+            // hover-only, so a click still falls through to the row underneath and selects the commit
+            ui.interact(r.expand2(Vec2::new(4.0, 6.0)), ui.scope_id().with(("more_refs", c.hash.as_str())), Sense::hover()).on_hover_text(names.join("\n"));
+            lx += 28.0;
+        }
         if lx > rect.left() + 13.0 { p.line_segment([Pos2::new(lx, ym), Pos2::new((x(l.col) - 12.0).min(tx - 10.0), ym)], Stroke::new(1.5, lc.gamma_multiply(0.6))); }
         // lane lines go on top of the horizontal connector, and the further right a lane is the higher it sits.
         // A line changing lanes runs along the node's row and turns the corner with a radius, instead of cutting diagonally

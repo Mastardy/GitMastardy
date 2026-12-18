@@ -63,7 +63,7 @@ impl App {
             // LOCAL
             let local: Vec<&RefInfo> = self.t.snap.refs.iter().filter(|b| b.full.starts_with("refs/heads/")).collect();
             if self.sec_head(ui, "LOCAL", shown(&local), acts) {
-                for b in local.iter().filter(|b| hit(&b.name)) { self.ref_row(ui, b, 'l', &b.name, &hb, 0.0, acts); }
+                self.ref_tree(ui, local.iter().filter(|b| hit(&b.name)).map(|b| (*b, b.name.as_str())).collect(), 'l', "D:l", 0.0, &hb, !f.is_empty(), acts);
             }
             // REMOTE: each remote expands on its own
             let remote_refs: Vec<&RefInfo> = self.t.snap.refs.iter().filter(|b| b.remote.is_some()).collect();
@@ -79,7 +79,7 @@ impl App {
                     });
                     if open {
                         if list.is_empty() { ui.horizontal(|ui| { ui.add_space(44.0); ui.label(RichText::new("No branches fetched yet").size(T_S).weak()); }); }
-                        for b in list.iter().filter(|b| hit(&b.name)) { self.ref_row(ui, b, 'r', &b.short, &hb, 16.0, acts); }
+                        self.ref_tree(ui, list.iter().filter(|b| hit(&b.name)).map(|b| (*b, b.short.as_str())).collect(), 'r', &format!("D:r:{rm}"), 16.0, &hb, !f.is_empty(), acts);
                     }
                 }
             }
@@ -114,6 +114,20 @@ impl App {
                 ui.horizontal(|ui| { ui.add_space(10.0); if ui.add_enabled(self.busy.is_none(), egui::Button::new("Update submodules").small()).clicked() { acts.push(Act::Run("Submodules", Op::SubmoduleUpdate)); } });
             }
         });
+    }
+
+    // branches as folders: "feat/task/sub" sits in feat > task. `rest` is the name below this level; folders first, then branches.
+    // A folder's key in open_secs means shut, so folders start open; a filter opens them all
+    fn ref_tree<'a>(&self, ui: &mut egui::Ui, items: Vec<(&'a RefInfo, &'a str)>, t: char, key: &str, indent: f32, hb: &str, filtering: bool, acts: &mut Vec<Act>) {
+        let mut dirs: std::collections::BTreeMap<&str, Vec<(&RefInfo, &str)>> = Default::default(); let mut leaves = vec![];
+        for (b, rest) in items { match rest.split_once('/') { Some((d, r)) => dirs.entry(d).or_default().push((b, r)), None => leaves.push((b, rest)) } }
+        for (d, kids) in dirs {
+            let k = format!("{key}/{d}"); let open = filtering || !self.open_secs.contains(&k);
+            let r = side_row(ui, indent, if open { ic::DOWN } else { ic::RIGHT }, d, Some(kids.len().to_string()), self.settings.accent, false).on_hover_text(format!("{d}/: {} branches", kids.len()));
+            if r.clicked() { acts.push(Act::Sec(k.clone())); }
+            if open { self.ref_tree(ui, kids, t, &k, indent + 14.0, hb, filtering, acts); }
+        }
+        for (b, label) in leaves { self.ref_row(ui, b, t, label, hb, indent, acts); }
     }
 
     // one branch / tag row: HEAD gets a green bar and a tick box, the eye on the right hides it from the graph

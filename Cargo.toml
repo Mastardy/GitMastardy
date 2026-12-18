@@ -1,10 +1,11 @@
 [package]
 name = "gitmastardy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+rfd = "0.18"
 
 # Linux needs a window system picked explicitly (Windows and macOS have one built in)
 [target.'cfg(target_os = "linux")'.dependencies]

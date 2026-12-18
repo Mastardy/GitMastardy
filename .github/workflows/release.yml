@@ -1,4 +1,5 @@
-# Publish a GitHub release when a version tag is pushed:  git tag v0.2.0 && git push origin v0.2.0
+# Publish a GitHub release when a version tag is pushed. The tag's message is the changelog (Markdown, so keep the # lines):
+#   git tag -a v0.2.0 --cleanup=whitespace -F notes.txt && git push origin v0.2.0
 # Attaches a Windows exe, a macOS app (Apple Silicon + Intel in one) and a Linux binary.
 name: Release
 
@@ -72,8 +73,15 @@ jobs:
     needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      # the release notes are the annotated tag's message (its changelog). checkout leaves the tag without its message, so fetch the tag itself
+      - name: Read the changelog from the tag
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.md
+          test -s notes.md || { echo "Tag $GITHUB_REF_NAME has no message: create it with git tag -a"; exit 1; }
       - uses: actions/download-artifact@v4
         with: { path: dist, merge-multiple: true }
       - name: Create the release
         env: { GH_TOKEN: '${{ github.token }}' }
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "GitMastardy $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "GitMastardy $GITHUB_REF_NAME" --notes-file notes.md
