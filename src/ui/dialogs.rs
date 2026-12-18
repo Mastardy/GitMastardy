@@ -1,5 +1,10 @@
 ﻿use super::*;
 
+// dims the app behind a dialog so the glass window reads as floating above it
+fn scrim(ctx: &egui::Context) {
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("scrim"))).rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(90));
+}
+
 impl App {
     // ----- progress dialog for long operations -----
     pub(super) fn progress_ui(&mut self, ctx: &egui::Context) {
@@ -7,13 +12,13 @@ impl App {
         let elapsed = job.started.elapsed();
         if !self.busy_net && elapsed < Duration::from_millis(600) { return; } // quick operations never flash a dialog
         let (p, accent) = (job.progress(), self.settings.accent);
-        let mut cancel = false;
+        let mut cancel = false; scrim(ctx);
         egui::Window::new(name).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_min_width(380.0);
             ui.label(RichText::new(if p.step.is_empty() { "Working..." } else { p.step.as_str() }).strong());
             ui.add_space(4.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
-            let pt = ui.painter(); pt.rect_filled(rect, 7.0, Color32::from_white_alpha(18));
+            let pt = ui.painter(); pt.rect_filled(rect, 7.0, HOVER);
             match p.pct {
                 Some(f) => { let mut r = rect; r.set_right(rect.left() + rect.width() * f.clamp(0.0, 1.0)); pt.rect_filled(r, 7.0, accent); }
                 None => { // no percentage from git: a sliding block shows it is alive
@@ -37,9 +42,9 @@ impl App {
     // ----- popups, settings, toasts -----
     pub(super) fn popup_ui(&mut self, ctx: &egui::Context) {
         let Some(mut p) = self.popup.take() else { return };
-        let mut clicked: Option<&'static str> = None; let accent = self.settings.accent;
+        let mut clicked: Option<&'static str> = None; let accent = self.settings.accent; scrim(ctx);
         egui::Window::new(p.title.clone()).collapsible(false).resizable(true).default_width(520.0).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            if p.err { ui.colored_label(DANGER, "Something went wrong"); }
+            ui.set_max_width(560.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 for (i, b) in p.body.iter().enumerate() {
                     ui.push_id(i, |ui| match b {
@@ -54,12 +59,17 @@ impl App {
                 let r = ui.add(egui::TextEdit::singleline(inp).desired_width(f32::INFINITY)); r.request_focus();
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { clicked = p.btns.iter().find(|b| b.st == St::Pri).map(|b| b.key); }
             }
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                for b in &p.btns {
-                    let mut t = RichText::new(&b.label); if b.st == St::Danger { t = t.color(DANGER); }
-                    let mut bt = egui::Button::new(t); if b.st == St::Pri { bt = bt.fill(accent.gamma_multiply(0.6)); }
-                    if ui.add(bt).clicked() { clicked = Some(b.key); }
+            ui.add_space(12.0);
+            // buttons on the right, in reading order: the first one listed is the leftmost
+            // a fixed-height row: a bare right_to_left layout would take the whole window height
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for b in p.btns.iter().rev() {
+                    let bt = match b.st {
+                        St::Pri => primary(b.label.clone(), true, accent),
+                        St::Danger => egui::Button::new(RichText::new(&b.label).color(DANGER)).fill(DANGER.gamma_multiply(0.14)),
+                        St::Norm => egui::Button::new(&b.label),
+                    };
+                    if ui.add(bt.min_size(Vec2::new(80.0, 28.0))).clicked() { clicked = Some(b.key); }
                 }
             });
         });

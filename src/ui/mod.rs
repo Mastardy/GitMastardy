@@ -4,55 +4,147 @@ mod dialogs;
 mod graph;
 mod left;
 mod right;
+pub(crate) mod term;
 mod top;
 mod viewer;
 
-const ORANGE: Color32 = Color32::from_rgb(255, 170, 60);
-const INK: Color32 = Color32::from_rgb(18, 20, 26);
-const GREEN: Color32 = Color32::from_rgb(78, 190, 92);
-const GREEN_BG: Color32 = Color32::from_rgb(40, 92, 46);
-
-fn shade(c: Color32, f: f32) -> Color32 { Color32::from_rgb((c.r() as f32 * f) as u8, (c.g() as f32 * f) as u8, (c.b() as f32 * f) as u8) }
+// Palette: warm graphite surfaces, darkest at the window edges (chrome), lightest where the work is (graph, diff). Mustard accent from settings.
+const ORANGE: Color32 = Color32::from_rgb(0xe0, 0x8a, 0x45); // work in progress: WIP node, stashes, conflicts
+const INK: Color32 = Color32::from_rgb(0x1b, 0x1a, 0x18); // text on accent or lane-coloured fills
+const HAND: egui::CursorIcon = egui::CursorIcon::PointingHand; // the click pointer, for every hand-painted widget
+pub(crate) const WELL: Color32 = Color32::from_rgb(0x17, 0x16, 0x14); // inset boxes: inputs, file lists, message
+pub(crate) const LINE: Color32 = Color32::from_rgba_premultiplied(13, 13, 13, 13); // hairlines between areas
+const HOVER: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10); // one hover tint everywhere
+const ICON_W: f32 = 18.0; // width one place icon takes in a branch chip
+const BAR: Color32 = Color32::from_rgb(0x1a, 0x19, 0x17); // chrome: tabs, toolbar, status bar, column header
+// three text sizes
+const T_S: f32 = 12.0;
+const T_B: f32 = 13.5;
+const T_H: f32 = 16.0;
+fn icon(sz: f32) -> FontId { FontId::new(sz, egui::FontFamily::Name("icons".into())) }
+fn disp(sz: f32) -> FontId { FontId::new(sz, egui::FontFamily::Name("display".into())) }
+fn strong(sz: f32) -> FontId { FontId::new(sz, egui::FontFamily::Name("strong".into())) }
+fn dim(c: Color32) -> Color32 { c.gamma_multiply(0.6) }
+// Segoe Fluent Icons code points
+mod ic {
+    pub const UNDO: char = '\u{E7A7}'; pub const REDO: char = '\u{E7A6}'; pub const FETCH: char = '\u{E895}'; pub const PULL: char = '\u{E896}'; pub const PUSH: char = '\u{E898}';
+    pub const STASH: char = '\u{E7B8}'; pub const POP: char = '\u{E7B5}'; pub const TERM: char = '\u{E756}'; pub const CLEAN: char = '\u{EA99}'; pub const SEARCH: char = '\u{E721}';
+    pub const RELOAD: char = '\u{E72C}'; pub const GEAR: char = '\u{E713}'; pub const FOLDER: char = '\u{ED25}'; pub const ADD: char = '\u{E710}'; pub const REMOVE: char = '\u{E738}';
+    pub const CLOSE: char = '\u{E711}'; pub const CLOUD: char = '\u{E753}'; pub const TAG: char = '\u{E8EC}'; pub const PC: char = '\u{E7F8}'; pub const EYE: char = '\u{E890}';
+    pub const HIDDEN: char = '\u{ED1A}'; pub const SORT: char = '\u{E8CB}'; pub const LIST: char = '\u{E8FD}'; pub const TREE: char = '\u{E8B7}'; pub const TRASH: char = '\u{E74D}';
+    pub const CHECK: char = '\u{E73E}'; pub const COPY: char = '\u{E8C8}'; pub const BACK: char = '\u{E72B}'; pub const DOWN: char = '\u{E70D}'; pub const RIGHT: char = '\u{E76C}';
+    pub const EDIT: char = '\u{E70F}'; pub const WARN: char = '\u{E7BA}'; pub const RENAME: char = '\u{E8AB}'; pub const ZOOM_IN: char = '\u{E8A3}'; pub const ZOOM_OUT: char = '\u{E71F}';
+    pub const BRANCH: char = '\0'; // not in the font: drawn by branch_glyph
+}
+// a git branch mark: trunk, a side branch curving off it, three nodes. Fluent icons have none
+fn branch_glyph(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
+    let (k, st) = (s / 16.0, Stroke::new((1.3 * s / 16.0).max(1.0), col));
+    let (a, b, d) = (c + Vec2::new(-3.5, -5.5) * k, c + Vec2::new(-3.5, 5.5) * k, c + Vec2::new(4.0, -3.5) * k);
+    p.line_segment([a, b], st);
+    p.add(egui::Shape::CubicBezier(egui::epaint::CubicBezierShape::from_points_stroke([d + Vec2::new(0.0, 2.0 * k), d + Vec2::new(0.0, 6.0 * k), a + Vec2::new(0.0, 6.0 * k), a + Vec2::new(0.0, 9.0 * k)], false, Color32::TRANSPARENT, st)));
+    for q in [a, b, d] { p.circle(q, 1.9 * k, Color32::TRANSPARENT, st); }
+}
+// an icon glyph, or the drawn branch mark
+fn draw_icon(p: &egui::Painter, c: Pos2, g: char, sz: f32, col: Color32) {
+    if g == ic::BRANCH { branch_glyph(p, c, sz, col); } else { p.text(c, Align2::CENTER_CENTER, g, icon(sz), col); }
+}
+// frameless icon button with a hover tint and a tooltip (which is also its accessible name)
+fn icon_btn(ui: &mut egui::Ui, g: char, tip: &str, on: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), if on { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, tip));
+    if on && resp.hovered() { ui.painter().rect_filled(rect, 5.0, HOVER); }
+    let col = if on { ui.visuals().text_color() } else { Color32::from_white_alpha(50) };
+    draw_icon(ui.painter(), rect.center(), g, 15.0, if on && resp.hovered() { col } else { dim(col) });
+    let resp = if on { resp.on_hover_cursor(HAND) } else { resp };
+    resp.on_hover_text(tip).clicked() && on
+}
+// the one primary action in a group: accent fill, ink text
+fn primary(text: impl Into<String>, on: bool, accent: Color32) -> egui::Button<'static> {
+    let t = RichText::new(text.into()).font(strong(T_B));
+    if on { egui::Button::new(t.color(INK)).fill(accent) } else { egui::Button::new(t.color(Color32::from_white_alpha(70))).fill(Color32::from_white_alpha(8)) }
+}
 
 fn avatar(p: &egui::Painter, c: Pos2, r: f32, name: &str, round: bool) {
     let col = name_color(name);
     if round { p.circle_filled(c, r, col); } else { p.rect_filled(Rect::from_center_size(c, Vec2::splat(r * 2.0)), r * 0.3, col); }
-    p.text(c, Align2::CENTER_CENTER, initials(name), FontId::proportional(r * 0.95), INK);
+    p.text(c, Align2::CENTER_CENTER, initials(name), strong(r * 0.8), INK);
+}
+// shorten in the middle with an ellipsis so the start and the end of a long branch name both stay readable
+fn fit_mid(p: &egui::Painter, s: &str, max_w: f32, f: &FontId) -> String {
+    let width = |t: &str| p.layout_no_wrap(t.to_string(), f.clone(), Color32::WHITE).size().x;
+    let (full, n) = (width(s), s.chars().count());
+    if full <= max_w || n < 5 { return s.to_string(); }
+    let cut = |keep: usize| { let (a, b) = (keep - keep / 2, keep / 2); format!("{}…{}", s.chars().take(a).collect::<String>(), s.chars().skip(n - b).collect::<String>()) };
+    // the estimate from the width ratio is only close, so walk down until it really fits
+    let mut keep = (((max_w / full) * n as f32) as usize).clamp(3, n - 1);
+    while keep > 3 && width(&cut(keep)) > max_w { keep -= 1; }
+    cut(keep)
 }
 // a label chip; None when it would not fit before `limit`
 fn pill(p: &egui::Painter, x: f32, ym: f32, text: &str, bg: Color32, fg: Color32, limit: f32) -> Option<f32> {
-    let g = p.layout_no_wrap(text.to_string(), FontId::proportional(12.5), fg);
-    let b = Rect::from_min_size(Pos2::new(x, ym - g.size().y / 2.0 - 3.0), g.size() + Vec2::new(12.0, 6.0));
+    let f = FontId::proportional(T_S); let text = fit_mid(p, text, limit - x - 12.0, &f);
+    let g = p.layout_no_wrap(text, f, fg);
+    let b = Rect::from_min_size(Pos2::new(x, ym - g.size().y / 2.0 - 2.0), g.size() + Vec2::new(12.0, 4.0));
     if b.right() > limit { return None; }
-    p.rect_filled(b, 5.0, bg); p.galley(b.min + Vec2::new(6.0, 3.0), g, fg); Some(b.width())
+    p.rect_filled(b, 4.0, bg); p.galley(b.min + Vec2::new(6.0, 2.0), g, fg); Some(b.width())
 }
-// toolbar button: caption on top, icon below
-fn tool_btn(ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, on: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(62.0, 56.0), if on { Sense::click() } else { Sense::hover() });
-    let p = ui.painter(); if on && resp.hovered() { p.rect_filled(rect, 6.0, Color32::from_white_alpha(16)); }
-    let col = if on { ui.visuals().text_color() } else { Color32::from_white_alpha(70) };
-    p.text(Pos2::new(rect.center().x, rect.top() + 11.0), Align2::CENTER_CENTER, label, FontId::proportional(13.0), col);
-    p.text(Pos2::new(rect.center().x, rect.bottom() - 16.0), Align2::CENTER_CENTER, icon, FontId::proportional(23.0), col);
+// where a branch lives: 'l' this PC, 'g' GitHub, 'a' GitLab, anything else a cloud
+fn place_icon(p: &egui::Painter, c: Pos2, kind: char, fg: Color32) {
+    match kind {
+        'l' => { p.text(c, Align2::CENTER_CENTER, ic::PC, icon(12.0), fg); }
+        'g' | 'a' => { // official logos, 64px RGBA baked from assets/*.svg, uploaded once
+            let (key, raw): (&str, &[u8]) = if kind == 'g' { ("logo-github", include_bytes!("../../assets/github.rgba")) } else { ("logo-gitlab", include_bytes!("../../assets/gitlab.rgba")) };
+            let ctx = p.ctx(); let id = egui::Id::new(key);
+            let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+                let t = ctx.load_texture(key, egui::ColorImage::from_rgba_unmultiplied([64, 64], raw), egui::TextureOptions::LINEAR);
+                ctx.data_mut(|d| d.insert_temp(id, t.clone())); t });
+            p.image(tex.id(), Rect::from_center_size(c, Vec2::splat(14.0)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE); }
+        _ => { p.text(c, Align2::CENTER_CENTER, ic::CLOUD, icon(12.0), fg); }
+    }
+}
+// a branch label chip: name, then one icon per place it exists (this PC, each remote). None when it would not fit before `limit`
+fn branch_pill(p: &egui::Painter, x: f32, ym: f32, full: &str, icons: &[char], bg: Color32, fg: Color32, limit: f32) -> Option<f32> {
+    let f = FontId::proportional(T_S); let extra = 12.0 + icons.len() as f32 * ICON_W; let text = fit_mid(p, full, limit - x - extra, &f);
+    let g = p.layout_no_wrap(text, f, fg);
+    let b = Rect::from_min_size(Pos2::new(x, ym - g.size().y / 2.0 - 2.0), g.size() + Vec2::new(extra, 4.0));
+    if b.right() > limit { return if icons.is_empty() { None } else { branch_pill(p, x, ym, full, &[], bg, fg, limit) }; } // too tight for the icons: keep the name, drop them
+    p.rect_filled(b, 4.0, bg);
+    let tw = g.size().x; p.galley(b.min + Vec2::new(6.0, 2.0), g, fg);
+    for (i, k) in icons.iter().enumerate() { place_icon(p, Pos2::new(b.left() + 6.0 + tw + 10.0 + i as f32 * ICON_W, ym), *k, fg); }
+    Some(b.width())
+}
+// toolbar button: icon on top, caption below
+fn tool_btn(ui: &mut egui::Ui, g: char, label: &str, tip: &str, on: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(58.0, 48.0), if on { Sense::click() } else { Sense::hover() }); let resp = if on { resp.on_hover_cursor(HAND) } else { resp };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, label));
+    let p = ui.painter(); if on && resp.hovered() { p.rect_filled(rect, 5.0, HOVER); }
+    let col = if on { ui.visuals().text_color() } else { Color32::from_white_alpha(55) };
+    draw_icon(p, Pos2::new(rect.center().x, rect.top() + 17.0), g, 17.0, col);
+    p.text(Pos2::new(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_CENTER, label, FontId::proportional(T_S), if on { dim(col) } else { col });
     resp.on_hover_text(tip).clicked() && on
 }
 // segmented toggle (Path | Tree); returns the clicked index
-fn seg(ui: &mut egui::Ui, accent: Color32, items: &[(&str, bool)]) -> Option<usize> {
+fn seg(ui: &mut egui::Ui, accent: Color32, items: &[(char, &str, bool)]) -> Option<usize> {
     let mut hit = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        for (i, (label, on)) in items.iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(74.0, 28.0), Sense::click());
-            let r = egui::CornerRadius { nw: if i == 0 { 6 } else { 0 }, sw: if i == 0 { 6 } else { 0 }, ne: if i + 1 == items.len() { 6 } else { 0 }, se: if i + 1 == items.len() { 6 } else { 0 } };
-            ui.painter().rect_filled(rect, r, if *on { accent.gamma_multiply(0.35) } else if resp.hovered() { Color32::from_white_alpha(14) } else { Color32::from_white_alpha(7) });
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, *label, FontId::proportional(14.0), if *on { Color32::WHITE } else { Color32::from_white_alpha(170) });
+        for (i, (g, label, on)) in items.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(66.0, 24.0), Sense::click()); let resp = resp.on_hover_cursor(HAND);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, *on, *label));
+            let r = egui::CornerRadius { nw: if i == 0 { 5 } else { 0 }, sw: if i == 0 { 5 } else { 0 }, ne: if i + 1 == items.len() { 5 } else { 0 }, se: if i + 1 == items.len() { 5 } else { 0 } };
+            let p = ui.painter(); let text = ui.visuals().text_color();
+            p.rect_filled(rect, r, if *on { accent.gamma_multiply(0.3) } else if resp.hovered() { HOVER } else { WELL });
+            let col = if *on { text } else { dim(text) };
+            p.text(Pos2::new(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, *g, icon(12.0), col);
+            p.text(Pos2::new(rect.left() + 27.0, rect.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(T_S), col);
             if resp.clicked() { hit = Some(i); }
         }
     });
     hit
 }
 // one-glyph status marker for a file row
-fn status_icon(letter: char, add: Color32, del: Color32) -> (&'static str, Color32) {
-    match letter { 'A' | '?' => ("+", add), 'D' => ("−", del), 'U' => ("!", ORANGE), 'R' | 'C' => ("»", Color32::from_rgb(120, 180, 255)), ' ' => ("·", Color32::GRAY), _ => ("✎", Color32::from_rgb(235, 180, 60)) }
+fn status_icon(letter: char, add: Color32, del: Color32) -> (char, Color32) {
+    match letter { 'A' | '?' => (ic::ADD, add), 'D' => (ic::REMOVE, del), 'U' => (ic::WARN, ORANGE), 'R' | 'C' => (ic::RENAME, Color32::from_rgb(0x7a, 0x95, 0xe8)), ' ' => ('·', Color32::GRAY), _ => (ic::EDIT, Color32::from_rgb(0xd9, 0xa6, 0x2e)) }
 }
 
 impl eframe::App for App {
@@ -71,6 +163,7 @@ impl eframe::App for App {
             egui::Panel::left("left").frame(side).default_size(270.0).min_size(190.0).show(ui, |ui| self.left(ui, &mut acts));
             egui::Panel::right("right").frame(side).default_size(380.0).min_size(280.0).show(ui, |ui| self.right(ui, &mut acts));
         }
+        self.term_panel(ui, &mut acts);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.settings.bg)).show(ui, |ui| {
             if !has_repo { self.welcome(ui, &mut acts); } else if self.t.cur.is_some() { self.viewer(ui, &mut acts); } else { self.graph(ui, &mut acts); }
         });

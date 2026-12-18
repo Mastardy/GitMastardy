@@ -3,24 +3,26 @@ mod git;
 mod ui;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextStyle, Vec2};
 use git::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DANGER: Color32 = Color32::from_rgb(235, 120, 120);
-const LANE_W: f32 = 22.0;
+const DANGER: Color32 = Color32::from_rgb(0xe0, 0x72, 0x5f);
+const LANE_W: f32 = 26.0;
+const PAGE: usize = 50; // commits loaded at first, and added each time you scroll near the end
 const NET_TIMEOUT: Duration = Duration::from_secs(300);
-const COLORS: [Color32; 8] = [Color32::from_rgb(0x1f, 0xc8, 0xe8), Color32::from_rgb(0x4a, 0x7d, 0xff), Color32::from_rgb(0xe8, 0x3e, 0xa6), Color32::from_rgb(0xe8, 0x4a, 0x4a),
-    Color32::from_rgb(0xff, 0x8a, 0x30), Color32::from_rgb(0xf2, 0xc8, 0x30), Color32::from_rgb(0x4c, 0xd0, 0x5a), Color32::from_rgb(0x9b, 0x6c, 0xf0)];
+// lane colours: same lightness, spread around the wheel, toned to sit on warm graphite
+const COLORS: [Color32; 8] = [Color32::from_rgb(0x4f, 0xb8, 0xc4), Color32::from_rgb(0x7a, 0x95, 0xe8), Color32::from_rgb(0xd0, 0x67, 0x9f), Color32::from_rgb(0xd9, 0x63, 0x5a),
+    Color32::from_rgb(0xe0, 0x8a, 0x45), Color32::from_rgb(0xc9, 0xb0, 0x4a), Color32::from_rgb(0x7f, 0xb0, 0x69), Color32::from_rgb(0x9a, 0x7f, 0xd1)];
 
 // ---------- settings (persisted) ----------
 #[derive(Clone, PartialEq)]
 struct Settings { bg: Color32, panel: Color32, accent: Color32, text: Color32, add: Color32, del: Color32, row: f32, font: f32, zoom: f32 }
 impl Default for Settings {
-    fn default() -> Self { Settings { bg: Color32::from_rgb(0x1e, 0x21, 0x28), panel: Color32::from_rgb(0x28, 0x2c, 0x34), accent: Color32::from_rgb(0x4e, 0xa8, 0xff),
-        text: Color32::from_rgb(0xe3, 0xe6, 0xec), add: Color32::from_rgb(0x5c, 0xc9, 0x6a), del: Color32::from_rgb(0xe6, 0x6a, 0x6a), row: 32.0, font: 14.0, zoom: 1.0 } }
+    fn default() -> Self { Settings { bg: Color32::from_rgb(0x25, 0x23, 0x20), panel: Color32::from_rgb(0x1f, 0x1e, 0x1b), accent: Color32::from_rgb(0xd9, 0xa6, 0x2e),
+        text: Color32::from_rgb(0xe6, 0xe1, 0xd6), add: Color32::from_rgb(0x8c, 0xbf, 0x6e), del: DANGER, row: 34.0, font: 13.5, zoom: 1.0 } }
 }
 fn cfg_dir() -> PathBuf { PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("GitMastardy") }
 fn hex(c: Color32) -> String { format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b()) }
@@ -29,7 +31,7 @@ impl Settings {
     fn load() -> Self {
         let mut s = Settings::default();
         let txt = std::fs::read_to_string(cfg_dir().join("settings.txt")).unwrap_or_default();
-        if !txt.lines().any(|l| l == "v=2") { return s; } // settings from the old look would override the new default theme
+        if !txt.lines().any(|l| l == "v=4") { return s; } // settings from the old look would override the new default theme
         for l in txt.lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
             match k { "bg" => s.bg = unhex(v).unwrap_or(s.bg), "panel" => s.panel = unhex(v).unwrap_or(s.panel), "accent" => s.accent = unhex(v).unwrap_or(s.accent),
@@ -40,30 +42,59 @@ impl Settings {
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(cfg_dir());
-        let _ = std::fs::write(cfg_dir().join("settings.txt"), format!("v=2\nbg={}\npanel={}\naccent={}\ntext={}\nadd={}\ndel={}\nrow={}\nfont={}\nzoom={}\n",
+        let _ = std::fs::write(cfg_dir().join("settings.txt"), format!("v=4\nbg={}\npanel={}\naccent={}\ntext={}\nadd={}\ndel={}\nrow={}\nfont={}\nzoom={}\n",
             hex(self.bg), hex(self.panel), hex(self.accent), hex(self.text), hex(self.add), hex(self.del), self.row, self.font, self.zoom));
     }
 }
-// Windows ships Segoe UI Symbol: borrow its arrows and shapes instead of bundling a font
+// Windows fonts instead of bundled ones: Segoe UI for text, Bahnschrift for titles, Cascadia Mono for code, Segoe Fluent Icons for icons.
+// shortcut: Windows-only paths; a missing file falls back to egui's built-in fonts (icons then show as boxes), add bundled fonts for other platforms
 fn load_fonts(ctx: &egui::Context) {
+    use egui::FontFamily as F;
     let mut fd = egui::FontDefinitions::default();
     let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    if let Ok(b) = std::fs::read(format!("{win}\\Fonts\\seguisym.ttf")) {
-        fd.font_data.insert("symbols".into(), Arc::new(egui::FontData::from_owned(b)));
-        for f in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] { fd.families.entry(f).or_default().push("symbols".into()); }
-    }
+    let mut add = |key: &str, files: &[&str], fam: F, first: bool| {
+        let Some(b) = files.iter().find_map(|f| std::fs::read(format!("{win}\\Fonts\\{f}")).ok()) else { return };
+        fd.font_data.insert(key.into(), Arc::new(egui::FontData::from_owned(b)));
+        let list = fd.families.entry(fam).or_default(); if first { list.insert(0, key.into()); } else { list.push(key.into()); }
+    };
+    add("segoe", &["segoeui.ttf"], F::Proportional, true);
+    add("cascadia", &["CascadiaMono.ttf", "consola.ttf"], F::Monospace, true);
+    add("symbols", &["seguisym.ttf"], F::Proportional, false);
+    add("bahn", &["bahnschrift.ttf", "segoeui.ttf"], F::Name("display".into()), true);
+    add("segoe-sb", &["seguisb.ttf", "segoeui.ttf"], F::Name("strong".into()), true);
+    add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"], F::Name("icons".into()), true);
+    // icon glyphs may sit inside ordinary text (a chevron in a heading), so the icon font is everyone's last fallback.
+    // named families need a fallback chain too, or a missing glyph panics the text layout
+    if fd.font_data.contains_key("icons") { fd.families.entry(F::Proportional).or_default().push("icons".into()); }
+    let base = fd.families[&F::Proportional].clone();
+    for n in ["display", "strong", "icons"] { fd.families.entry(F::Name(n.into())).or_default().extend(base.iter().cloned()); }
     ctx.set_fonts(fd);
 }
 fn apply_style(ctx: &egui::Context, s: &Settings) {
     let mut st = egui::Style::default();
     let mut v = egui::Visuals::dark();
-    v.panel_fill = s.panel; v.window_fill = s.panel; v.extreme_bg_color = s.bg; v.override_text_color = Some(s.text);
-    v.selection.bg_fill = s.accent.gamma_multiply(0.55); v.hyperlink_color = s.accent;
+    v.panel_fill = s.panel; v.window_fill = s.panel; v.extreme_bg_color = ui::WELL; v.faint_bg_color = s.bg; v.override_text_color = Some(s.text);
+    v.selection.bg_fill = s.accent.gamma_multiply(0.38); v.selection.stroke = Stroke::new(1.0, s.text); v.hyperlink_color = s.accent;
+    v.text_cursor.stroke = Stroke::new(2.0, s.accent); v.warn_fg_color = s.accent; v.error_fg_color = s.del;
     let r = egui::CornerRadius::same(5);
     v.widgets.noninteractive.corner_radius = r; v.widgets.inactive.corner_radius = r; v.widgets.hovered.corner_radius = r; v.widgets.active.corner_radius = r; v.widgets.open.corner_radius = r;
-    v.window_corner_radius = egui::CornerRadius::same(9);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, ui::LINE);
+    let sh = egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(120) };
+    v.window_fill = s.panel; v.window_stroke = Stroke::new(1.0, Color32::from_white_alpha(22));
+    v.window_shadow = sh; v.popup_shadow = sh;
+    v.window_corner_radius = egui::CornerRadius::same(10); v.menu_corner_radius = egui::CornerRadius::same(8);
+    let (w, h) = (Color32::from_rgb(0x33, 0x30, 0x2b), Color32::from_rgb(0x40, 0x3c, 0x36));
+    v.widgets.inactive.weak_bg_fill = w; v.widgets.inactive.bg_fill = w; v.widgets.hovered.weak_bg_fill = h; v.widgets.hovered.bg_fill = h;
+    v.widgets.active.weak_bg_fill = s.accent.gamma_multiply(0.45); v.widgets.open.weak_bg_fill = h;
+    v.widgets.inactive.bg_stroke = Stroke::NONE; v.widgets.hovered.bg_stroke = Stroke::NONE; v.widgets.active.bg_stroke = Stroke::NONE;
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand); // hand over everything clickable
     st.visuals = v;
-    for (_, f) in st.text_styles.iter_mut() { f.size *= s.font / 13.0; }
+    // three sizes: small 12, body 13.5, heading 16 (ratio ~1.125), scaled together by the font setting
+    let k = s.font / 13.5; let p = |z: f32| FontId::proportional(z * k);
+    st.text_styles = [(TextStyle::Small, p(12.0)), (TextStyle::Body, p(13.5)), (TextStyle::Button, p(13.5)),
+        (TextStyle::Heading, FontId::new(16.0 * k, egui::FontFamily::Name("display".into()))), (TextStyle::Monospace, FontId::monospace(12.5 * k))].into();
+    st.spacing.button_padding = Vec2::new(10.0, 4.0); st.spacing.item_spacing = Vec2::new(8.0, 6.0); st.spacing.interact_size.y = 26.0;
+    st.animation_time = 0.12;
     ctx.set_global_style(st);
     ctx.set_zoom_factor(s.zoom);
 }
@@ -95,27 +126,48 @@ fn name_color(name: &str) -> Color32 { COLORS[name.bytes().fold(5381u32, |a, b| 
 
 // ---------- graph layout (same lane algorithm as the web version) ----------
 struct Lane { col: usize, before: Vec<Option<String>>, outs: Vec<usize>, merged: Vec<usize> }
-fn layout(cs: &[Commit]) -> Vec<Lane> {
-    let mut lanes: Vec<Option<String>> = vec![];
+// Lane assignment. The first-parent chain from HEAD (the branch you are working on) always lives in lane 0, the far left; everything else is packed to its right.
+fn layout(cs: &[Commit], head: &str, wip: bool) -> Vec<Lane> {
+    let by: HashMap<&str, &Commit> = cs.iter().map(|c| (c.hash.as_str(), c)).collect();
+    let mut main: HashSet<&str> = HashSet::new();
+    let mut h = head; while let Some(c) = by.get(h) { if !main.insert(h) { break; } match c.parents.first() { Some(p) => h = p.as_str(), None => break } }
+    let lo = if main.is_empty() { 0 } else { 1 }; // first lane other branches may use
+    let alloc = |lanes: &mut Vec<Option<String>>| { let i = lanes.iter().skip(lo).position(|l| l.is_none()).map_or(lanes.len().max(lo), |i| i + lo); if i >= lanes.len() { lanes.resize(i + 1, None); } i };
+    // with uncommitted work the WIP node hangs off HEAD, so lane 0 is already open at the top and its line runs down to the HEAD commit, past any newer commits
+    let mut lanes: Vec<Option<String>> = if wip && main.contains(head) { vec![Some(head.to_string())] } else { vec![] };
     cs.iter().map(|c| {
         let before = lanes.clone();
         let col = match lanes.iter().position(|l| l.as_deref() == Some(&c.hash)) {
             Some(i) => i,
-            None => { let i = lanes.iter().position(|l| l.is_none()).unwrap_or(lanes.len()); if i == lanes.len() { lanes.push(None); } lanes[i] = Some(c.hash.clone()); i }
+            None => { let i = if main.contains(c.hash.as_str()) { if lanes.is_empty() { lanes.push(None); } 0 } else { alloc(&mut lanes) }; lanes[i] = Some(c.hash.clone()); i }
         };
         let merged: Vec<usize> = lanes.iter().enumerate().filter(|(_, h)| h.as_deref() == Some(&c.hash)).map(|(i, _)| i).collect();
         for &i in &merged { lanes[i] = None; }
         let mut outs = vec![];
         for (n, p) in c.parents.iter().enumerate() {
             let k = match lanes.iter().position(|l| l.as_deref() == Some(p.as_str())) {
+                _ if n == 0 && main.contains(c.hash.as_str()) => { if lanes.is_empty() { lanes.push(None); } lanes[0] = Some(p.clone()); 0 } // the working branch keeps going down lane 0
                 Some(k) => k,
-                None => { let k = if n == 0 { col } else { lanes.iter().position(|l| l.is_none()).unwrap_or(lanes.len()) }; if k == lanes.len() { lanes.push(None); } lanes[k] = Some(p.clone()); k }
+                None => { let k = if n == 0 { col } else { alloc(&mut lanes) }; if k >= lanes.len() { lanes.resize(k + 1, None); } lanes[k] = Some(p.clone()); k }
             };
             outs.push(k);
         }
         while matches!(lanes.last(), Some(None)) { lanes.pop(); }
         Lane { col, before, outs, merged }
     }).collect()
+}
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    fn c(h: &str, p: &[&str]) -> Commit { Commit { hash: h.into(), parents: p.iter().map(|x| x.to_string()).collect(), author: "a".into(), date: String::new(), refs: vec![], subject: String::new() } }
+    #[test] fn head_branch_is_leftmost() {
+        // newest first: feature tip F (off M1), then HEAD tip H (off M1), then M1, M0
+        let l = layout(&[c("F", &["M1"]), c("H", &["M1"]), c("M1", &["M0"]), c("M0", &[])], "H", false);
+        assert_eq!((l[1].col, l[2].col, l[3].col), (0, 0, 0)); assert!(l[0].col > 0);
+        // with WIP, lane 0 is drawn from the top down to HEAD even though F is newer
+        let l = layout(&[c("F", &["M1"]), c("H", &["M1"]), c("M1", &[])], "H", true);
+        assert!(l[0].before[0].is_some() && l[0].col > 0);
+    }
 }
 
 // ---------- file tree ----------
@@ -176,7 +228,7 @@ enum Act {
     Select(Option<String>), OpenFile(String, Src, bool), Run(&'static str, Op), Popup(Popup), Name(NameKind), Copy(String),
     Dir(String), Sec(String), Reveal(String), Cleanup, CloseFile, Tab(Tab), Hunk(usize), Reload,
     OpenRepo(String), NewTab, SwitchTab(usize), CloseTab(usize), ToggleHide(String), ShowAll, Undo, Redo,
-    SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, AllFiles(bool), AskOpen, Terminal,
+    SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, LoadMore, AllFiles(bool), AskOpen, Terminal,
 }
 enum Msg { Snap(String, Snap), Done(String, &'static str, R, Snap), Cleanup(String, CleanupInfo) }
 struct Toast { msg: String, err: bool, at: Instant }
@@ -188,10 +240,11 @@ struct RepoState {
     repo: String, snap: Snap, lanes: Vec<Lane>, gw: f32, sel: Option<String>, files: Vec<Entry>, details: Option<Details>, cur: Option<Cur>, msg: String, desc: String, amend: bool,
     scroll_to: Option<usize>, collapsed: HashSet<String>, hidden: HashSet<String>, undo: Vec<Pos>, redo: Vec<Pos>, pending: Option<Pos>, skip_record: bool,
     search: Search, all_files: bool, filter: String,
+    limit: usize, loading: bool, // history is loaded in pages: `limit` commits so far, `loading` while the next page is on its way
 }
 impl RepoState {
     fn new(repo: String) -> Self {
-        RepoState { repo, snap: Snap::default(), lanes: vec![], gw: 40.0, sel: None, files: vec![], details: None, cur: None, msg: String::new(), desc: String::new(), amend: false, scroll_to: None,
+        RepoState { limit: PAGE, loading: false, repo, snap: Snap::default(), lanes: vec![], gw: 40.0, sel: None, files: vec![], details: None, cur: None, msg: String::new(), desc: String::new(), amend: false, scroll_to: None,
             collapsed: HashSet::new(), hidden: HashSet::new(), undo: vec![], redo: vec![], pending: None, skip_record: false, search: Search::default(), all_files: false, filter: String::new() }
     }
     fn pos(&self) -> Pos { let h = &self.snap.head; Pos { branch: if h.branch.starts_with('(') { None } else { Some(h.branch.clone()) }, hash: h.oid.clone() } }
@@ -201,7 +254,7 @@ struct App {
     t: RepoState, parked: Vec<Option<RepoState>>, act: usize, recent: Vec<String>,
     popup: Option<Popup>, toasts: Vec<Toast>, busy: Option<&'static str>, tx: Sender<Msg>, rx: Receiver<Msg>,
     settings: Settings, show_settings: bool, open_secs: HashSet<String>, ctx: egui::Context, last_ignore: Vec<String>,
-    job: Option<Arc<Job>>, busy_net: bool, cancelling: bool, path_mode: bool, sort_desc: bool,
+    job: Option<Arc<Job>>, busy_net: bool, cancelling: bool, path_mode: bool, sort_desc: bool, split: f32, gw_user: f32, term: Option<ui::term::Term>,
 }
 
 fn menu_item(ui: &mut egui::Ui, label: impl Into<String>, on: bool, danger: bool) -> bool {
@@ -232,7 +285,7 @@ impl App {
         let t = states[act].take().unwrap();
         let (tx, rx) = channel();
         let a = App { t, parked: states, act, recent, popup: None, toasts: vec![], busy: None, tx, rx, settings, show_settings: false,
-            open_secs: ["LOCAL", "REMOTE", "STASHES", "SUBMODULES"].iter().map(|s| s.to_string()).collect(), ctx: ctx.clone(), last_ignore: vec![], job: None, busy_net: false, cancelling: false, path_mode: true, sort_desc: false };
+            open_secs: ["LOCAL", "REMOTE", "STASHES", "SUBMODULES"].iter().map(|s| s.to_string()).collect(), ctx: ctx.clone(), last_ignore: vec![], job: None, busy_net: false, cancelling: false, path_mode: true, sort_desc: false, split: 0.5, gw_user: 0.0, term: None };
         a.spawn_load(); a
     }
     // ----- tabs -----
@@ -264,16 +317,16 @@ impl App {
     // ----- background work: git never runs on the UI thread -----
     fn spawn_load(&self) {
         if self.t.repo.is_empty() { return; }
-        let (tx, repo, hidden, ctx) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone());
-        std::thread::spawn(move || { let s = Snap::load(&repo, &hidden); let _ = tx.send(Msg::Snap(repo, s)); ctx.request_repaint(); });
+        let (tx, repo, hidden, ctx, limit) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone(), self.t.limit);
+        std::thread::spawn(move || { let s = Snap::load(&repo, &hidden, limit); let _ = tx.send(Msg::Snap(repo, s)); ctx.request_repaint(); });
     }
     fn run(&mut self, name: &'static str, op: Op) {
         if self.busy.is_some() || self.t.repo.is_empty() { return; }
         self.busy = Some(name); self.busy_net = op.is_net(); self.cancelling = false;
         self.t.pending = if matches!(op, Op::Commit(_) | Op::Amend(_) | Op::Merge { .. } | Op::Rebase(_) | Op::CherryPick(_) | Op::Revert(_) | Op::Reset { .. } | Op::Pull(_) | Op::Checkout { .. } | Op::CheckoutCommit(_) | Op::Branch { .. }) { Some(self.t.pos()) } else { None };
         let job = Job::new(if op.is_net() { Some(NET_TIMEOUT) } else { None }); self.job = Some(job.clone());
-        let (tx, repo, hidden, ctx) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone());
-        std::thread::spawn(move || { let res = with_job(job, || op.exec(&repo)); let snap = Snap::load(&repo, &hidden); let _ = tx.send(Msg::Done(repo, name, res, snap)); ctx.request_repaint(); });
+        let (tx, repo, hidden, ctx, limit) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone(), self.t.limit);
+        std::thread::spawn(move || { let res = with_job(job, || op.exec(&repo)); let snap = Snap::load(&repo, &hidden, limit); let _ = tx.send(Msg::Done(repo, name, res, snap)); ctx.request_repaint(); });
     }
     fn spawn_cleanup(&self) {
         let (tx, repo, ctx) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone());
@@ -307,7 +360,7 @@ impl App {
     }
     fn apply_snap(&mut self, s: Snap) {
         let t = &mut self.t;
-        t.snap = s; t.lanes = layout(&t.snap.commits);
+        t.snap = s; t.loading = false; t.lanes = layout(&t.snap.commits, &t.snap.head.oid, !t.snap.status.is_empty());
         let maxl = t.lanes.iter().map(|l| l.before.len().max(l.col + 1).max(l.outs.iter().map(|o| o + 1).max().unwrap_or(0))).max().unwrap_or(1).max(1);
         t.gw = maxl as f32 * LANE_W + 14.0;
         let known: HashSet<&str> = t.snap.refs.iter().map(|r| r.full.as_str()).collect();
@@ -452,12 +505,12 @@ impl App {
             Act::Run(n, op) => { if let Op::Ignore { patterns, .. } = &op { self.last_ignore = patterns.clone(); } self.run(n, op) }
             Act::Popup(p) => self.popup = Some(p),
             Act::Name(k) => {
-                let (title, text, val) = match &k {
-                    NameKind::Branch(f) => ("New branch", format!("Create a branch from {} and switch to it.", f.as_ref().map(|f| f.chars().take(12).collect::<String>()).unwrap_or("HEAD".into())), String::new()),
-                    NameKind::Tag(h) => ("New tag", format!("Tag {} as:", &h[..h.len().min(7)]), String::new()),
-                    NameKind::Rename(o) => ("Rename branch", format!("New name for {o}:"), o.clone()),
+                let (title, text, val, go) = match &k {
+                    NameKind::Branch(f) => ("New branch", format!("Create a branch from {} and switch to it.", f.as_ref().map(|f| if f.len() == 40 && f.chars().all(|c| c.is_ascii_hexdigit()) { f[..7].to_string() } else { f.clone() }).unwrap_or("HEAD".into())), String::new(), "Create branch"),
+                    NameKind::Tag(h) => ("New tag", format!("Tag {} as:", &h[..h.len().min(7)]), String::new(), "Create tag"),
+                    NameKind::Rename(o) => ("Rename branch", format!("New name for {o}:"), o.clone(), "Rename"),
                 };
-                self.popup = Some(Popup { title: title.into(), err: false, body: vec![B::P(text)], input: Some(val), btns: vec![btn("ok", "OK", St::Pri), btn("", "Cancel", St::Norm)], kind: PK::Name(k) });
+                self.popup = Some(Popup { title: title.into(), err: false, body: vec![B::P(text)], input: Some(val), btns: vec![btn("ok", go, St::Pri), btn("", "Cancel", St::Norm)], kind: PK::Name(k) });
             }
             Act::AskOpen => self.popup = Some(Popup { title: "Open repository".into(), err: false, body: vec![B::P("Path to a git repository:".into())], input: Some(String::new()), btns: vec![btn("ok", "Open", St::Pri), btn("", "Cancel", St::Norm)], kind: PK::OpenPath }),
             Act::Copy(t) => { self.ctx.copy_text(t.clone()); self.toast(format!("Copied: {t}"), false); }
@@ -476,9 +529,8 @@ impl App {
                 let rev = c.src == Src::Staged; self.run("Hunk", Op::ApplyHunk { patch, reverse: rev });
             },
             Act::Reload => self.spawn_load(),
-            Act::Terminal => { // a console in the repo folder; the launcher itself stays hidden
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("cmd").args(["/c", "start", "", "/D", &self.t.repo, "cmd"]).creation_flags(0x0800_0000).spawn();
+            Act::Terminal => { // embedded shell under the history; a second click (or the panel's ✕) closes it
+                if self.term.is_some() { self.term = None; } else { self.term = ui::term::Term::start(&self.t.repo, &self.ctx); if self.term.is_none() { self.toast("Could not start the shell.".into(), true); } }
             }
             Act::OpenRepo(p) => self.open_repo(p),
             Act::NewTab => if self.busy.is_none() { self.new_tab() },
@@ -499,6 +551,7 @@ impl App {
             Act::Zoom(z) => { self.settings.zoom = ((self.settings.zoom + z).clamp(0.6, 2.0) * 20.0).round() / 20.0; apply_style(&self.ctx, &self.settings); self.settings.save(); }
             Act::PathMode(b) => self.path_mode = b,
             Act::SortToggle => self.sort_desc = !self.sort_desc,
+            Act::LoadMore => if !self.t.loading { self.t.loading = true; self.t.limit += PAGE * 2; self.spawn_load(); },
             Act::AllFiles(b) => { self.t.all_files = b; self.reload_files(); }
         }
     }

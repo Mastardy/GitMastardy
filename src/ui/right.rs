@@ -10,10 +10,28 @@ impl App {
     fn view_bar(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         ui.horizontal(|ui| {
             ui.add_space(10.0);
-            if ui.add(egui::Button::new(RichText::new(if self.sort_desc { "⇅ Z-A" } else { "⇅ A-Z" }).size(14.0)).frame(false)).on_hover_text("Sort order").clicked() { acts.push(Act::SortToggle); }
-            ui.add_space((ui.available_width() - 160.0).max(0.0) / 2.0 - 40.0);
-            match seg(ui, self.settings.accent, &[("≡ Path", self.path_mode), ("▤ Tree", !self.path_mode)]) { Some(0) => acts.push(Act::PathMode(true)), Some(1) => acts.push(Act::PathMode(false)), _ => {} }
+            match seg(ui, self.settings.accent, &[(ic::LIST, "Path", self.path_mode), (ic::TREE, "Tree", !self.path_mode)]) { Some(0) => acts.push(Act::PathMode(true)), Some(1) => acts.push(Act::PathMode(false)), _ => {} }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                if ui.add(egui::Button::new(RichText::new(if self.sort_desc { "Z to A" } else { "A to Z" }).size(T_S)).frame(false)).on_hover_text("Change sort order").clicked() { acts.push(Act::SortToggle); }
+                ui.label(RichText::new(ic::SORT).font(icon(11.0)).weak());
+            });
         });
+    }
+    // a list heading: chevron + title + count, an action on the right
+    fn list_head(&self, ui: &mut egui::Ui, key: &str, title: &str, n: usize, action: &str, col: Color32, on: bool, acts: &mut Vec<Act>) -> bool {
+        let shut = self.t.collapsed.contains(key); let mut hit = false;
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            let r = ui.add(egui::Button::new(RichText::new(format!("{}  {title}", if shut { ic::RIGHT } else { ic::DOWN })).font(disp(T_B))).frame(false)).on_hover_cursor(HAND);
+            ui.label(RichText::new(n.to_string()).size(T_S).weak());
+            if r.clicked() { acts.push(Act::Dir(key.into())); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(10.0);
+                hit = ui.add_enabled(on, egui::Button::new(RichText::new(action).size(T_S).color(col)).fill(col.gamma_multiply(0.14))).clicked();
+            });
+        });
+        hit
     }
 
     fn wip_panel(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
@@ -24,106 +42,102 @@ impl App {
         // commit box pinned to the bottom
         egui::Panel::bottom("commit_box").frame(egui::Frame::new().fill(self.settings.panel).inner_margin(egui::Margin::same(12))).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Commit Message").size(15.5));
+                ui.label(RichText::new("Commit message").font(disp(T_B)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let was = self.t.amend;
-                    ui.checkbox(&mut self.t.amend, "Amend");
+                    ui.checkbox(&mut self.t.amend, "Amend").on_hover_cursor(HAND);
                     if self.t.amend && !was && self.t.msg.is_empty() { // pre-fill with the last commit's subject
                         if let Some(c) = self.t.snap.commits.iter().find(|c| c.hash == self.t.snap.head.oid) { self.t.msg = c.subject.clone(); }
                     }
                 });
             });
             ui.add_space(4.0);
-            ui.add(egui::TextEdit::singleline(&mut self.t.msg).hint_text("Summary").font(FontId::proportional(17.0)).margin(egui::Margin::symmetric(10, 9)).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut self.t.msg).hint_text("Summary").font(FontId::proportional(T_B)).margin(egui::Margin::symmetric(8, 7)).desired_width(f32::INFINITY));
             ui.add_space(4.0);
-            ui.add(egui::TextEdit::multiline(&mut self.t.desc).hint_text("Description").margin(egui::Margin::symmetric(10, 9)).desired_rows(4).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::multiline(&mut self.t.desc).hint_text("Description (optional)").margin(egui::Margin::symmetric(8, 7)).desired_rows(3).desired_width(f32::INFINITY));
             ui.add_space(8.0);
             let msg = self.t.msg.trim().to_string(); let amend = self.t.amend;
             let ok = !msg.is_empty() && (amend || !s.is_empty()) && self.busy.is_none();
-            let label = if msg.is_empty() { "Type a message to commit".to_string() } else if amend { "Amend last commit".into() } else if s.is_empty() { "Stage files to commit".into() } else { format!("Commit changes to {} file{}", s.len(), if s.len() == 1 { "" } else { "s" }) };
-            let b = egui::Button::new(RichText::new(label).size(16.0).color(if ok { Color32::WHITE } else { Color32::from_white_alpha(100) })).fill(if ok { GREEN_BG } else { GREEN_BG.gamma_multiply(0.45) }).stroke(Stroke::new(1.0, GREEN.gamma_multiply(if ok { 0.9 } else { 0.4 })));
-            if ui.add_sized([ui.available_width(), 40.0], b).clicked() && ok {
+            let label = if msg.is_empty() { "Type a message to commit".to_string() } else if amend { "Amend last commit".into() } else if s.is_empty() { "Stage files to commit".into() } else { format!("Commit {} file{}", s.len(), if s.len() == 1 { "" } else { "s" }) };
+            if ui.add_sized([ui.available_width(), 34.0], primary(label, ok, accent)).clicked() && ok {
                 let full = if self.t.desc.trim().is_empty() { msg } else { format!("{msg}\n\n{}", self.t.desc.trim()) };
                 acts.push(Act::Run("Commit", if amend { Op::Amend(full) } else { Op::Commit(full) }));
             }
         });
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.scope(|ui| {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                if ui.add_enabled(n > 0, egui::Button::new(RichText::new("🗑").size(16.0).color(DANGER)).fill(DANGER.gamma_multiply(0.18))).on_hover_text("Discard all changes...").clicked() {
-                    let files: Vec<String> = self.t.snap.status.iter().map(|e| e.file.clone()).collect();
-                    acts.push(Act::Popup(confirm("Discard all changes?", vec![B::P(format!("Discard every change (staged and unstaged) in {n} file{}, back to HEAD?", if n == 1 { "" } else { "s" })), B::P("New files will be deleted. This cannot be undone.".into())], "Discard all", "Discard", Op::Discard { files, staged: true })));
-                }
-                ui.label(RichText::new(format!("{n} file change{} on", if n == 1 { "" } else { "s" })).size(15.5));
-                egui::Frame::new().fill(accent.gamma_multiply(0.3)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| { ui.label(RichText::new(&self.t.snap.head.branch).size(15.0).color(accent)); });
+                ui.add_space(12.0);
+                ui.label(RichText::new(format!("{n} changed file{} on", if n == 1 { "" } else { "s" })).font(disp(T_B)));
+                ui.label(RichText::new(&self.t.snap.head.branch).font(disp(T_B)).color(accent));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    let r = ui.add_enabled(n > 0, egui::Button::new(RichText::new(ic::TRASH).font(icon(13.0)).color(DANGER)).frame(false)).on_hover_text("Discard all changes...").on_disabled_hover_text("Nothing to discard");
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, n > 0, "Discard all changes"));
+                    if r.clicked() {
+                        let files: Vec<String> = self.t.snap.status.iter().map(|e| e.file.clone()).collect();
+                        acts.push(Act::Popup(confirm("Discard all changes?", vec![B::P(format!("Discard every change (staged and unstaged) in {n} file{}, back to HEAD?", if n == 1 { "" } else { "s" })), B::P("New files will be deleted. This cannot be undone.".into())], &format!("Discard {n} file{}", if n == 1 { "" } else { "s" }), "Discard", Op::Discard { files, staged: true })));
+                    }
+                });
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             self.view_bar(ui, acts);
             ui.add_space(8.0);
             let idle = self.busy.is_none();
-            let well = shade(self.settings.panel, 0.82);
-            // UNSTAGED
+            let list_frame = egui::Frame::new().fill(WELL).corner_radius(5.0).inner_margin(egui::Margin::same(4)).outer_margin(egui::Margin::symmetric(10, 4));
+            let total = (ui.available_height() - 2.0 * 34.0 - 14.0 - 20.0).max(120.0); // room for the two lists
+            // unstaged
             let shut = self.t.collapsed.contains("sec:u");
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                let r = ui.add(egui::Label::new(RichText::new(format!("{} Unstaged Files ({})", if shut { "▸" } else { "▾" }, u.len())).size(16.0)).sense(Sense::click()));
-                if r.clicked() { acts.push(Act::Dir("sec:u".into())); }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(10.0);
-                    if ui.add_enabled(!u.is_empty() && idle, egui::Button::new(RichText::new("Stage all changes").size(14.5).color(Color32::from_rgb(150, 235, 160))).fill(GREEN_BG)).clicked() { acts.push(Act::Run("Stage", Op::Stage(u.iter().map(|e| e.file.clone()).collect()))); }
-                });
-            });
-            if !shut { egui::Frame::new().fill(well).corner_radius(5.0).inner_margin(egui::Margin::same(8)).outer_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-                ui.set_min_height(70.0); ui.set_width(ui.available_width());
-                if u.is_empty() { ui.label(RichText::new("Nothing to stage").weak()); } else if self.path_mode { self.entry_list(ui, &u, 'u', acts); } else { self.tree(ui, &u, 'u', acts); }
-            }); }
-            ui.add_space(8.0);
-            // STAGED
+            if self.list_head(ui, "sec:u", "Unstaged", u.len(), "Stage all", self.settings.add, !u.is_empty() && idle, acts) { acts.push(Act::Run("Stage", Op::Stage(u.iter().map(|e| e.file.clone()).collect()))); }
+            if !shut { let fh = (total * self.split - 24.0).max(60.0); list_frame.show(ui, |ui| {
+                ui.set_width(ui.available_width()); ui.set_height(fh); egui::ScrollArea::vertical().id_salt("us").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if u.is_empty() { ui.add_space(6.0); ui.label(RichText::new("  No unstaged changes").weak()); } else if self.path_mode { self.entry_list(ui, &u, 'u', acts); } else { self.tree(ui, &u, 'u', acts); }
+            }); }); }
+            // draggable divider: how much room unstaged vs staged get
+            let (dr, dresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::drag());
+            let dresp = dresp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+            if dresp.dragged() { self.split = (self.split + dresp.drag_delta().y / total).clamp(0.1, 0.9); }
+            ui.painter().rect_filled(Rect::from_center_size(dr.center(), Vec2::new(36.0, 3.0)), 2.0, Color32::from_white_alpha(if dresp.hovered() || dresp.dragged() { 110 } else { 35 }));
+            // staged
             let shut = self.t.collapsed.contains("sec:s");
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                let r = ui.add(egui::Label::new(RichText::new(format!("{} Staged Files ({})", if shut { "▸" } else { "▾" }, s.len())).size(16.0)).sense(Sense::click()));
-                if r.clicked() { acts.push(Act::Dir("sec:s".into())); }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(10.0);
-                    if ui.add_enabled(!s.is_empty() && idle, egui::Button::new(RichText::new("Unstage all changes").size(14.5).color(Color32::from_rgb(255, 150, 150))).fill(DANGER.gamma_multiply(0.18))).clicked() { acts.push(Act::Run("Unstage", Op::Unstage(s.iter().map(|e| e.file.clone()).collect()))); }
-                });
-            });
-            if !shut { egui::Frame::new().fill(well).corner_radius(5.0).inner_margin(egui::Margin::same(8)).outer_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-                ui.set_min_height(70.0); ui.set_width(ui.available_width());
-                if s.is_empty() { ui.label(RichText::new("Nothing staged").weak()); } else if self.path_mode { self.entry_list(ui, &s, 's', acts); } else { self.tree(ui, &s, 's', acts); }
-            }); }
+            if self.list_head(ui, "sec:s", "Staged", s.len(), "Unstage all", self.settings.text, !s.is_empty() && idle, acts) { acts.push(Act::Run("Unstage", Op::Unstage(s.iter().map(|e| e.file.clone()).collect()))); }
+            if !shut { let fh = (ui.available_height() - 12.0).max(60.0); list_frame.show(ui, |ui| {
+                ui.set_width(ui.available_width()); ui.set_height(fh); egui::ScrollArea::vertical().id_salt("ss").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if s.is_empty() { ui.add_space(6.0); ui.label(RichText::new("  Stage files to include them in the next commit").weak()); } else if self.path_mode { self.entry_list(ui, &s, 's', acts); } else { self.tree(ui, &s, 's', acts); }
+            }); }); }
         });
     }
 
     fn commit_panel(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let (bg, accent) = (self.settings.bg, self.settings.accent);
+        let accent = self.settings.accent;
         let Some(h) = self.t.sel.clone() else { return };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                if ui.small_button("←").on_hover_text("Back to working changes").clicked() { acts.push(Act::Select(None)); }
-                ui.label(RichText::new(format!("commit: {}", &h[..h.len().min(7)])).strong().size(15.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.add_space(8.0); if ui.small_button("Copy").on_hover_text("Copy full hash").clicked() { acts.push(Act::Copy(h.clone())); } });
+                ui.add_space(4.0);
+                if icon_btn(ui, ic::BACK, "Back to working changes", true) { acts.push(Act::Select(None)); }
+                ui.label(RichText::new("Commit").font(disp(T_B)));
+                ui.label(RichText::new(&h[..h.len().min(7)]).monospace().color(accent));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.add_space(4.0); if icon_btn(ui, ic::COPY, "Copy full hash", true) { acts.push(Act::Copy(h.clone())); } });
             });
             ui.add_space(4.0);
             if let Some(d) = self.t.details.clone() {
                 let (head, rest) = d.body.split_once('\n').map(|(a, b)| (a.to_string(), b.trim().to_string())).unwrap_or((d.body.clone(), String::new()));
-                egui::Frame::new().fill(shade(bg, 0.9)).corner_radius(6.0).inner_margin(12.0).outer_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
+                egui::Frame::new().fill(WELL).corner_radius(5.0).inner_margin(12.0).outer_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().id_salt("msg").max_height(160.0).show(ui, |ui| {
-                        ui.label(RichText::new(head).size(16.0).strong());
-                        if !rest.is_empty() { ui.add_space(4.0); ui.label(RichText::new(rest).weak()); }
+                    egui::ScrollArea::vertical().id_salt("msg").max_height(180.0).show(ui, |ui| {
+                        ui.label(RichText::new(head).font(strong(T_H - 1.0)));
+                        if !rest.is_empty() { ui.add_space(6.0); ui.label(RichText::new(rest).color(dim(self.settings.text))); }
                     });
                 });
                 ui.add_space(10.0);
                 let person = |ui: &mut egui::Ui, name: &str, verb: &str, date: &str| {
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover()); avatar(ui.painter(), rect.center(), 19.0, name, true);
-                        ui.vertical(|ui| { ui.label(RichText::new(name).strong().size(15.0)); ui.label(RichText::new(format!("{verb} @ {}", pretty_date(date))).weak().size(12.5)); });
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover()); avatar(ui.painter(), rect.center(), 16.0, name, true);
+                        ui.vertical(|ui| { ui.spacing_mut().item_spacing.y = 1.0; ui.label(RichText::new(name).font(strong(T_B))); ui.label(RichText::new(format!("{verb} {}", pretty_date(date).replace(" @ ", " at "))).weak().size(T_S)); });
                     });
                 };
                 person(ui, &d.author, "authored", &d.author_date);
@@ -132,27 +146,28 @@ impl App {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
-                        ui.label(RichText::new(if d.parents.len() > 1 { "parents:" } else { "parent:" }).weak());
+                        ui.label(RichText::new(if d.parents.len() > 1 { "Parents" } else { "Parent" }).weak());
                         for p in &d.parents { let known = self.t.snap.commits.iter().any(|c| c.hash == *p);
-                            let r = ui.add_enabled(known, egui::Link::new(&p[..p.len().min(7)])).on_hover_text(if known { "Go to this commit" } else { "Not in the loaded history" });
+                            let r = ui.add_enabled(known, egui::Link::new(RichText::new(&p[..p.len().min(7)]).monospace())).on_hover_text("Go to this commit").on_disabled_hover_text("Not in the loaded history");
                             if r.clicked() { if let Some(i) = self.t.snap.commits.iter().position(|c| c.hash == *p) { acts.push(Act::Select(Some(p.clone()))); self.t.scroll_to = Some(i); } } }
                     });
                 }
             }
-            ui.add_space(10.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new(format!("{} file change{}", self.t.files.len(), if self.t.files.len() == 1 { "" } else { "s" })).size(15.5).color(accent));
+                ui.add_space(12.0);
+                let n = self.t.files.len();
+                ui.label(RichText::new(if self.t.all_files { format!("{n} file{}", if n == 1 { "" } else { "s" }) } else { format!("{n} changed file{}", if n == 1 { "" } else { "s" }) }).font(disp(T_B)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(10.0);
-                    let mut all = self.t.all_files; if ui.checkbox(&mut all, "View all files").changed() { acts.push(Act::AllFiles(all)); }
+                    let mut all = self.t.all_files; if ui.checkbox(&mut all, RichText::new("Show all files").size(T_S)).on_hover_cursor(HAND).changed() { acts.push(Act::AllFiles(all)); }
                 });
             });
             ui.add_space(6.0);
             self.view_bar(ui, acts);
             ui.add_space(8.0);
-            egui::Frame::new().fill(shade(self.settings.panel, 0.82)).corner_radius(5.0).inner_margin(egui::Margin::same(8)).outer_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            egui::Frame::new().fill(WELL).corner_radius(5.0).inner_margin(egui::Margin::same(4)).outer_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
+                ui.set_width(ui.available_width()); ui.spacing_mut().item_spacing.y = 0.0;
                 if self.path_mode { self.flat_list(ui, acts); } else { self.tree(ui, &self.t.files, 'c', acts); }
             });
         });
@@ -175,25 +190,39 @@ impl App {
     // one file: status icon, name (folder dimmed when `full`), hover buttons to stage / unstage
     fn file_row(&self, ui: &mut egui::Ui, e: &Entry, kind: char, full: bool, acts: &mut Vec<Act>) {
         let letter = match kind { 'u' => if e.untracked() { '?' } else { e.code[1] }, _ => e.code[0] };
-        let (ic, color) = status_icon(letter, self.settings.add, self.settings.del);
+        let (glyph, color) = status_icon(letter, self.settings.add, self.settings.del);
         let src = match kind { 'u' => Src::Unstaged, 's' => Src::Staged, _ => Src::Commit(self.t.sel.clone().unwrap_or_default()) };
         let on = self.t.cur.as_ref().map_or(false, |c| c.file == e.file && c.src == src);
         let (dir, name) = if full { match e.file.rfind('/') { Some(k) => (&e.file[..=k], &e.file[k + 1..]), None => ("", e.file.as_str()) } } else { ("", e.file.trim_end_matches('/').rsplit('/').next().unwrap_or("")) };
-        let r = ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.label(RichText::new(ic).color(color).size(15.0)); ui.add_space(8.0);
-            if !dir.is_empty() { ui.label(RichText::new(dir).size(14.5).color(self.settings.text.gamma_multiply(0.55))); }
-            let r = ui.selectable_label(on, RichText::new(name).size(15.0)).on_hover_text(&e.file);
-            if r.clicked() { acts.push(Act::OpenFile(e.file.clone(), src.clone(), e.untracked())); }
-            if kind != 'c' {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new(if kind == 'u' { "+" } else { "−" }).size(16.0).color(if kind == 'u' { self.settings.add } else { self.settings.del })).frame(false)).on_hover_text(if kind == 'u' { "Stage" } else { "Unstage" }).clicked() {
-                        acts.push(if kind == 'u' { Act::Run("Stage", Op::Stage(vec![e.file.clone()])) } else { Act::Run("Unstage", Op::Unstage(vec![e.file.clone()])) });
-                    }
-                });
-            }
-            r
-        }).inner;
+        // a row: status icon, name (the folder dimmed, the file name bright), stage / unstage on the right
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click()); let r = r.on_hover_cursor(HAND);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &e.file));
+        let btn = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.center().y), Vec2::new(24.0, 22.0));
+        let bresp = (kind != 'c').then(|| ui.interact(btn, ui.make_persistent_id(("fbtn", &e.file, kind)), Sense::click()).on_hover_cursor(HAND));
+        let p = ui.painter_at(rect);
+        if on { p.rect_filled(rect, 4.0, self.settings.accent.gamma_multiply(0.22)); } else if r.hovered() { p.rect_filled(rect, 4.0, HOVER); }
+        p.text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::CENTER_CENTER, glyph, icon(11.0), color);
+        // a long path keeps its file name: the folder part is clipped first
+        let end = if kind != 'c' { btn.left() - 4.0 } else { rect.right() - 8.0 };
+        let fnt = FontId::proportional(T_B); let room = end - rect.left() - 28.0;
+        let name_w = p.layout_no_wrap(name.to_string(), fnt.clone(), self.settings.text).size().x;
+        let dir = if dir.is_empty() { String::new() } else { fit_mid(&p, dir, (room - name_w).max(24.0), &fnt) };
+        let mut job = egui::text::LayoutJob::default();
+        if !dir.is_empty() { job.append(&dir, 0.0, egui::TextFormat::simple(fnt.clone(), dim(self.settings.text))); }
+        job.append(name, 0.0, egui::TextFormat::simple(fnt, self.settings.text));
+        let g = p.layout_job(job);
+        p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(end, rect.bottom()))).galley(Pos2::new(rect.left() + 28.0, rect.center().y - g.size().y / 2.0), g, self.settings.text);
+        let mut staged_click = false;
+        if let Some(b) = &bresp {
+            let stage = kind == 'u'; let c = if stage { self.settings.add } else { self.settings.text };
+            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if stage { "Stage" } else { "Unstage" }));
+            if b.hovered() { p.rect_filled(btn, 4.0, c.gamma_multiply(0.2)); }
+            p.text(btn.center(), Align2::CENTER_CENTER, if stage { ic::ADD } else { ic::REMOVE }, icon(11.0), if b.hovered() || r.hovered() { c } else { dim(c).gamma_multiply(0.7) });
+            staged_click = b.clone().on_hover_text(if stage { "Stage" } else { "Unstage" }).clicked();
+        }
+        let r = r.on_hover_text(&e.file);
+        if staged_click { acts.push(if kind == 'u' { Act::Run("Stage", Op::Stage(vec![e.file.clone()])) } else { Act::Run("Unstage", Op::Unstage(vec![e.file.clone()])) }); }
+        else if r.clicked() { acts.push(Act::OpenFile(e.file.clone(), src.clone(), e.untracked())); }
         if kind != 'c' { r.context_menu(|ui| self.entry_menu(ui, &[e], kind, &e.file, false, acts)); }
     }
 
@@ -205,12 +234,13 @@ impl App {
             let key = format!("{kind}:{path}"); let shut = self.t.collapsed.contains(&key);
             let items: Vec<&Entry> = list.iter().filter(|e| in_dir(&e.file, &path)).collect();
             let r = ui.horizontal(|ui| {
-                let r = ui.selectable_label(false, RichText::new(format!("{} {}  ({})", if shut { "▸" } else { "▾" }, label, d.n)).size(15.0).color(self.settings.text.gamma_multiply(0.7))).on_hover_text(&path);
+                let r = ui.add(egui::Button::new(RichText::new(format!("{}  {}  ", if shut { ic::RIGHT } else { ic::DOWN }, label)).color(dim(self.settings.text))).frame(false)).on_hover_text(&path);
+                ui.label(RichText::new(d.n.to_string()).size(T_S).weak());
                 if r.clicked() { acts.push(Act::Dir(key.clone())); }
                 if kind != 'c' {
                     let stage = kind == 'u';
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new(if stage { "+" } else { "−" }).size(16.0).color(if stage { self.settings.add } else { self.settings.del })).frame(false)).on_hover_text(if stage { "Stage folder" } else { "Unstage folder" }).clicked() {
+                        if icon_btn(ui, if stage { ic::ADD } else { ic::REMOVE }, if stage { "Stage folder" } else { "Unstage folder" }, true) {
                             let fs: Vec<String> = items.iter().filter(|e| if stage { e.unstaged() } else { e.staged() }).map(|e| e.file.clone()).collect();
                             if !fs.is_empty() { acts.push(if stage { Act::Run("Stage", Op::Stage(fs)) } else { Act::Run("Unstage", Op::Unstage(fs)) }); }
                         }
