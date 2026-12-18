@@ -3,3 +3,10 @@
 /build.bat
 /Build-Debug.bat
 /Build-Release.bat
+
+# editor and OS clutter
+.idea/
+.vscode/
+*.pdb
+.DS_Store
+Thumbs.db
