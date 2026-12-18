@@ -85,8 +85,6 @@ impl App {
         if let Some(i) = self.t.scroll_to.take() { sa = sa.vertical_scroll_offset((i as f32 * row_h - 120.0).max(0.0)); }
         let n = self.t.snap.commits.len();
         sa.show_rows(ui, row_h, n, |ui, range| {
-            // near the bottom of what is loaded (and there may be more): ask for the next page
-            if range.end + 12 >= n && n >= self.t.limit && !self.t.loading { acts.push(Act::LoadMore); }
             for r in range {
                 let resp = self.graph_row(ui, r);
                 if resp.clicked() { acts.push(Act::Select(Some(self.t.snap.commits[r].hash.clone()))); }

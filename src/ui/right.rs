@@ -10,7 +10,7 @@ impl App {
     fn view_bar(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         ui.horizontal(|ui| {
             ui.add_space(10.0);
-            match seg(ui, self.settings.accent, &[(ic::LIST, "Path", self.path_mode), (ic::TREE, "Tree", !self.path_mode)]) { Some(0) => acts.push(Act::PathMode(true)), Some(1) => acts.push(Act::PathMode(false)), _ => {} }
+            match seg(ui, self.settings.accent, &[(ic::LIST, "Path", self.path_mode), (ic::TREE, "Tree", !self.path_mode)], false) { Some(0) => acts.push(Act::PathMode(true)), Some(1) => acts.push(Act::PathMode(false)), _ => {} }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 if ui.add(egui::Button::new(RichText::new(if self.sort_desc { "Z to A" } else { "A to Z" }).size(T_S)).frame(false)).on_hover_text("Change sort order").clicked() { acts.push(Act::SortToggle); }

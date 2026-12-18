@@ -34,7 +34,7 @@ mod ic {
     pub const HIDDEN: char = '\u{E224}'; pub const SORT: char = '\u{E444}'; pub const LIST: char = '\u{E2F0}'; pub const TREE: char = '\u{E67C}'; pub const TRASH: char = '\u{E4A6}';
     pub const CHECK: char = '\u{E182}'; pub const COPY: char = '\u{E1CA}'; pub const BACK: char = '\u{E058}'; pub const DOWN: char = '\u{E136}'; pub const RIGHT: char = '\u{E13A}';
     pub const EDIT: char = '\u{E3B4}'; pub const WARN: char = '\u{E4E0}'; pub const RENAME: char = '\u{E0A0}'; pub const ZOOM_IN: char = '\u{E310}'; pub const ZOOM_OUT: char = '\u{E30E}';
-    pub const UP: char = '\u{E13C}';
+    pub const UP: char = '\u{E13C}'; pub const SPLIT: char = '\u{E870}'; pub const INLINE: char = '\u{E484}'; pub const HUNK: char = '\u{E3D8}';
     pub const BRANCH: char = '\0'; // not in the font: drawn by branch_glyph
 }
 // a git branch mark: trunk, a side branch curving off it, three nodes. Fluent icons have none
@@ -124,20 +124,23 @@ fn tool_btn(ui: &mut egui::Ui, g: char, label: &str, tip: &str, on: bool) -> boo
     p.text(Pos2::new(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_CENTER, label, FontId::proportional(T_S), if on { dim(col) } else { col });
     resp.on_hover_text(tip).clicked() && on
 }
-// segmented toggle (Path | Tree); returns the clicked index
-fn seg(ui: &mut egui::Ui, accent: Color32, items: &[(char, &str, bool)]) -> Option<usize> {
+// segmented toggle (Path | Tree); returns the clicked index. With `icons_only` the label becomes the tooltip and accessible name
+fn seg(ui: &mut egui::Ui, accent: Color32, items: &[(char, &str, bool)], icons_only: bool) -> Option<usize> {
     let mut hit = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for (i, (g, label, on)) in items.iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(66.0, 24.0), Sense::click()); let resp = resp.on_hover_cursor(HAND);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(if icons_only { 30.0 } else { 66.0 }, 24.0), Sense::click()); let resp = resp.on_hover_cursor(HAND);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, *on, *label));
+            let resp = if icons_only { resp.on_hover_text(*label) } else { resp };
             let r = egui::CornerRadius { nw: if i == 0 { 5 } else { 0 }, sw: if i == 0 { 5 } else { 0 }, ne: if i + 1 == items.len() { 5 } else { 0 }, se: if i + 1 == items.len() { 5 } else { 0 } };
             let p = ui.painter(); let text = ui.visuals().text_color();
             p.rect_filled(rect, r, if *on { accent.gamma_multiply(0.3) } else if resp.hovered() { HOVER } else { WELL });
             let col = if *on { text } else { dim(text) };
-            p.text(Pos2::new(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, *g, icon(12.0), col);
-            p.text(Pos2::new(rect.left() + 27.0, rect.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(T_S), col);
+            if icons_only { p.text(rect.center(), Align2::CENTER_CENTER, *g, icon(14.0), col); } else {
+                p.text(Pos2::new(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, *g, icon(12.0), col);
+                p.text(Pos2::new(rect.left() + 27.0, rect.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(T_S), col);
+            }
             if resp.clicked() { hit = Some(i); }
         }
     });

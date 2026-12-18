@@ -49,20 +49,27 @@ fn change_bg(p: &egui::Painter, rect: Rect, k: char, pal: &Pal) {
 fn code(p: &egui::Painter, x: f32, cy: f32, t: &str, base: Color32, pal: &Pal) {
     let g = p.layout_job(hl(t, pal.hash, &pal.font, base)); p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, base);
 }
-// who last changed line i: a bar in the commit's colour on every line, avatar, message and date on the first line of each run; hover for the rest
-fn blame_cell(ui: &egui::Ui, rect: Rect, b: &[Blame], i: usize, pal: &Pal) {
+// who last changed line i: a bar in the commit's colour on every line, avatar, message and date on the first line of each run; hover for the rest.
+// Click opens the file as it was in that commit (and selects the commit in the graph)
+fn blame_cell(ui: &egui::Ui, rect: Rect, b: &[Blame], i: usize, pal: &Pal, acts: &mut Vec<Act>) {
     let Some(x) = b.get(i) else { return };
+    let unc = x.hash.bytes().all(|c| c == b'0');
     let p = ui.painter();
+    if !unc {
+        let r = ui.interact(rect, ui.scope_id().with(("blame", i)), Sense::click()).on_hover_cursor(HAND)
+            .on_hover_text(format!("{}\n{} on {}, commit {}\nClick to see the file in this commit", x.summary, x.author, ymd(x.time), &x.hash[..x.hash.len().min(7)]));
+        if r.hovered() { p.rect_filled(rect, 0.0, HOVER); }
+        if r.clicked() { acts.push(Act::OpenFile(x.file.clone(), Src::Commit(x.hash.clone()), false)); }
+    }
     p.rect_filled(Rect::from_min_max(Pos2::new(rect.right() - 3.0, rect.top()), rect.max), 0.0, name_color(&x.hash).gamma_multiply(0.8));
     if i > 0 && b[i - 1].hash == x.hash { return; }
-    let unc = x.hash.bytes().all(|c| c == b'0'); let cy = rect.center().y; let f = FontId::proportional(T_S);
+    let cy = rect.center().y; let f = FontId::proportional(T_S);
     let (msg, date) = if unc { ("Not committed yet".to_string(), String::new()) } else { (x.summary.clone(), ymd(x.time)) };
     if !unc { avatar(p, Pos2::new(rect.left() + 16.0, cy), 8.0, &x.author, true); }
     let dg = p.layout_no_wrap(date, f.clone(), pal.gutter); let dx = rect.right() - 12.0 - dg.size().x;
     p.galley(Pos2::new(dx, cy - dg.size().y / 2.0), dg, pal.gutter);
     p.with_clip_rect(Rect::from_min_max(Pos2::new(rect.left() + 30.0, rect.top()), Pos2::new(dx - 8.0, rect.bottom())))
         .text(Pos2::new(rect.left() + 30.0, cy), Align2::LEFT_CENTER, msg, f, if unc { pal.gutter } else { pal.text });
-    if !unc { ui.interact(rect, ui.scope_id().with(("blame", i)), Sense::hover()).on_hover_text(format!("{}\n{} on {}, commit {}", x.summary, x.author, ymd(x.time), &x.hash[..x.hash.len().min(7)])); }
 }
 // the whole diff in one strip: a tick per changed row and a box around what is on screen. Click or drag to go there; returns the row
 fn change_map(ui: &egui::Ui, rect: Rect, kinds: &[char], view: (f32, f32), pal: &Pal) -> Option<usize> {
@@ -104,16 +111,18 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             if editable {
-                if ui.add_enabled(dirty, primary("Save", dirty, accent)).on_hover_text("Save the file (Ctrl+S)").on_disabled_hover_text("No unsaved changes").clicked() { acts.push(Act::Save); }
-                if !dirty { ui.label(RichText::new("You can type in File view to edit the working copy").size(T_S).color(dim(text))); }
-            } else if on_disk && ui.button(RichText::new(format!("{}  Edit in working directory", ic::EDIT)).size(T_S)).on_hover_text("Open the file as it is on disk now, where you can change it").clicked() { acts.push(Act::EditWorking); }
-            let room = bar.center().x - 66.0 - ui.cursor().min.x; if room > 8.0 { ui.add_space(room); }
-            match seg(ui, accent, &[(ic::LIST, "File", c.tab == Tab::File), (ic::RENAME, "Diff", c.tab == Tab::Diff)]) { Some(0) => acts.push(Act::Tab(Tab::File)), Some(1) => acts.push(Act::Tab(Tab::Diff)), _ => {} }
+                if ui.add_enabled(dirty, primary("Save", dirty, accent)).on_hover_text("Save the file (Ctrl+S)").on_disabled_hover_text("No unsaved changes. Type in File view to edit the working copy").clicked() { acts.push(Act::Save); }
+            } else if on_disk && ui.button(RichText::new(format!("{}  Edit", ic::EDIT)).size(T_S)).on_hover_text("Open the file as it is on disk now, where you can change it").clicked() { acts.push(Act::EditWorking); }
+            // File | Diff sits in the middle, but moves left before it would run under the right-hand group (its width from the last frame)
+            let rw_id = ui.scope_id().with("viewer_right_w"); let rw: f32 = ui.data(|d| d.get_temp(rw_id)).unwrap_or(300.0);
+            let room = (bar.center().x - 66.0).min(bar.right() - rw - 132.0 - 12.0) - ui.cursor().min.x; if room > 8.0 { ui.add_space(room); }
+            match seg(ui, accent, &[(ic::LIST, "File", c.tab == Tab::File), (ic::RENAME, "Diff", c.tab == Tab::Diff)], false) { Some(0) => acts.push(Act::Tab(Tab::File)), Some(1) => acts.push(Act::Tab(Tab::Diff)), _ => {} }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { // first added is rightmost
                 ui.add_space(8.0);
-                for (m, label, tip) in [(DMode::Split, "Split", "Old and new side by side"), (DMode::Inline, "Inline", "The whole file with the changes in place"), (DMode::Hunk, "Hunk", "Only the changed blocks")] {
-                    if ui.selectable_label(c.tab == Tab::Diff && self.dmode == m, RichText::new(label).size(T_S)).on_hover_text(tip).clicked() { acts.push(Act::DiffMode(m)); }
-                }
+                let on = |m| c.tab == Tab::Diff && self.dmode == m;
+                let modes = [(ic::HUNK, "Hunk: only the changed blocks", on(DMode::Hunk)), (ic::INLINE, "Inline: the whole file with the changes in place", on(DMode::Inline)), (ic::SPLIT, "Split: old and new side by side", on(DMode::Split))];
+                let hit = ui.allocate_ui_with_layout(Vec2::new(90.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| seg(ui, accent, &modes, true)).inner;
+                if let Some(i) = hit { acts.push(Act::DiffMode([DMode::Hunk, DMode::Inline, DMode::Split][i])); }
                 ui.separator();
                 let nav = c.tab == Tab::Diff && has_changes;
                 if icon_btn(ui, ic::DOWN, "Next change", nav) { step = 1; }
@@ -122,6 +131,7 @@ impl App {
                 if ui.selectable_label(self.hist_on, RichText::new("History").size(T_S)).on_hover_text("Commits that changed this file").clicked() { acts.push(Act::History(!self.hist_on)); }
                 let bl = self.blame_on && c.tab == Tab::File;
                 if ui.selectable_label(bl, RichText::new("Blame").size(T_S)).on_hover_text("Who last changed each line").clicked() { acts.push(Act::Blame(!bl)); }
+                let w = ui.min_rect().width(); ui.data_mut(|d| d.insert_temp(rw_id, w));
             });
         });
         if editable && ui.input_mut(|i| i.consume_shortcut(&SAVE)) { acts.push(Act::Save); }
@@ -161,7 +171,7 @@ impl App {
                             let r = row.rect().translate(out.galley_pos.to_vec2());
                             if r.bottom() < clip.top() || r.top() > clip.bottom() { continue; }
                             ui.painter().text(Pos2::new(x0 + gx + NUM_W - 10.0, r.center().y), Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), pal.gutter);
-                            if let Some(b) = blame { blame_cell(ui, Rect::from_min_size(Pos2::new(x0, r.top()), Vec2::new(BW, r.height())), b, i, &pal); }
+                            if let Some(b) = blame { blame_cell(ui, Rect::from_min_size(Pos2::new(x0, r.top()), Vec2::new(BW, r.height())), b, i, &pal, acts); }
                         }
                     });
                 });
@@ -171,7 +181,7 @@ impl App {
                 egui::ScrollArea::both().id_salt("file").auto_shrink([false, false]).show_rows(ui, rh, lines.len(), |ui, range| {
                     for i in range {
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, rh), Sense::hover());
-                        if let Some(b) = blame { blame_cell(ui, Rect::from_min_size(rect.min, Vec2::new(BW, rh)), b, i, &pal); }
+                        if let Some(b) = blame { blame_cell(ui, Rect::from_min_size(rect.min, Vec2::new(BW, rh)), b, i, &pal, acts); }
                         let p = ui.painter();
                         p.text(Pos2::new(rect.left() + gx + NUM_W - 10.0, rect.center().y), Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), pal.gutter);
                         code(p, rect.left() + gx + NUM_W, rect.center().y, lines[i], text, &pal);

@@ -11,7 +11,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DANGER: Color32 = Color32::from_rgb(0xe0, 0x72, 0x5f);
 const LANE_W: f32 = 26.0;
-const PAGE: usize = 50; // commits loaded at first, and added each time you scroll near the end
 const NET_TIMEOUT: Duration = Duration::from_secs(300);
 // lane colours: same lightness, spread around the wheel, toned to sit on warm graphite
 const COLORS: [Color32; 8] = [Color32::from_rgb(0x4f, 0xb8, 0xc4), Color32::from_rgb(0x7a, 0x95, 0xe8), Color32::from_rgb(0xd0, 0x67, 0x9f), Color32::from_rgb(0xd9, 0x63, 0x5a),
@@ -287,7 +286,7 @@ enum Act {
     Select(Option<String>), OpenFile(String, Src, bool), Run(&'static str, Op), Popup(Popup), Name(NameKind), Copy(String),
     Dir(String), Sec(String), Reveal(String), Cleanup, CloseFile, Tab(Tab), Hunk(usize), Reload,
     OpenRepo(String), NewTab, SwitchTab(usize), CloseTab(usize), ToggleHide(String), ShowAll, Undo, Redo,
-    SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, LoadMore, AllFiles(bool), AskOpen, Terminal,
+    SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, AllFiles(bool), AskOpen, Terminal,
     DiffMode(DMode), Blame(bool), History(bool), EditWorking, Save,
 }
 enum Msg { Snap(String, Snap), Done(String, &'static str, R, Snap), Cleanup(String, CleanupInfo), Blame(String, String, Vec<Blame>), Hist(String, String, Vec<(Commit, String)>) }
@@ -300,12 +299,11 @@ struct RepoState {
     repo: String, snap: Snap, lanes: Vec<Lane>, gw: f32, sel: Option<String>, files: Vec<Entry>, details: Option<Details>, cur: Option<Cur>, msg: String, desc: String, amend: bool,
     scroll_to: Option<usize>, collapsed: HashSet<String>, hidden: HashSet<String>, undo: Vec<Pos>, redo: Vec<Pos>, pending: Option<Pos>, skip_record: bool,
     search: Search, all_files: bool, filter: String,
-    limit: usize, loading: bool, // history is loaded in pages: `limit` commits so far, `loading` while the next page is on its way
     blame: Option<(String, Vec<Blame>)>, hist: Option<(String, Vec<(Commit, String)>)>, // keyed by blame_key / the file the history was opened on
 }
 impl RepoState {
     fn new(repo: String) -> Self {
-        RepoState { limit: PAGE, loading: false, repo, snap: Snap::default(), lanes: vec![], gw: 40.0, sel: None, files: vec![], details: None, cur: None, msg: String::new(), desc: String::new(), amend: false, scroll_to: None,
+        RepoState { repo, snap: Snap::default(), lanes: vec![], gw: 40.0, sel: None, files: vec![], details: None, cur: None, msg: String::new(), desc: String::new(), amend: false, scroll_to: None,
             collapsed: HashSet::new(), hidden: HashSet::new(), undo: vec![], redo: vec![], pending: None, skip_record: false, search: Search::default(), all_files: false, filter: String::new(), blame: None, hist: None }
     }
     fn pos(&self) -> Pos { let h = &self.snap.head; Pos { branch: if h.branch.starts_with('(') { None } else { Some(h.branch.clone()) }, hash: h.oid.clone() } }
@@ -379,16 +377,16 @@ impl App {
     // ----- background work: git never runs on the UI thread -----
     fn spawn_load(&self) {
         if self.t.repo.is_empty() { return; }
-        let (tx, repo, hidden, ctx, limit) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone(), self.t.limit);
-        std::thread::spawn(move || { let s = Snap::load(&repo, &hidden, limit); let _ = tx.send(Msg::Snap(repo, s)); ctx.request_repaint(); });
+        let (tx, repo, hidden, ctx) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone());
+        std::thread::spawn(move || { let s = Snap::load(&repo, &hidden); let _ = tx.send(Msg::Snap(repo, s)); ctx.request_repaint(); });
     }
     fn run(&mut self, name: &'static str, op: Op) {
         if self.busy.is_some() || self.t.repo.is_empty() { return; }
         self.busy = Some(name); self.busy_net = op.is_net(); self.cancelling = false;
         self.t.pending = if matches!(op, Op::Commit(_) | Op::Amend(_) | Op::Merge { .. } | Op::Rebase(_) | Op::CherryPick(_) | Op::Revert(_) | Op::Reset { .. } | Op::Pull(_) | Op::Checkout { .. } | Op::CheckoutCommit(_) | Op::Branch { .. }) { Some(self.t.pos()) } else { None };
         let job = Job::new(if op.is_net() { Some(NET_TIMEOUT) } else { None }); self.job = Some(job.clone());
-        let (tx, repo, hidden, ctx, limit) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone(), self.t.limit);
-        std::thread::spawn(move || { let res = with_job(job, || op.exec(&repo)); let snap = Snap::load(&repo, &hidden, limit); let _ = tx.send(Msg::Done(repo, name, res, snap)); ctx.request_repaint(); });
+        let (tx, repo, hidden, ctx) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone());
+        std::thread::spawn(move || { let res = with_job(job, || op.exec(&repo)); let snap = Snap::load(&repo, &hidden); let _ = tx.send(Msg::Done(repo, name, res, snap)); ctx.request_repaint(); });
     }
     // blame and file history can take a while on big repos: load them off the UI thread, keep showing the old data meanwhile
     fn spawn_blame(&self) {
@@ -444,7 +442,7 @@ impl App {
     }
     fn apply_snap(&mut self, s: Snap) {
         let t = &mut self.t;
-        t.snap = s; t.loading = false; t.lanes = layout(&t.snap.commits, &t.snap.head.oid, !t.snap.status.is_empty());
+        t.snap = s; t.lanes = layout(&t.snap.commits, &t.snap.head.oid, !t.snap.status.is_empty());
         let maxl = t.lanes.iter().map(|l| l.before.len().max(l.col + 1).max(l.outs.iter().map(|o| o + 1).max().unwrap_or(0))).max().unwrap_or(1).max(1);
         t.gw = maxl as f32 * LANE_W + 14.0;
         let known: HashSet<&str> = t.snap.refs.iter().map(|r| r.full.as_str()).collect();
@@ -608,6 +606,10 @@ impl App {
             Act::OpenFile(f, s, u) => {
                 // a file outside the history being shown (not one of its older paths) gets its own history
                 if self.hist_on && !self.t.hist.as_ref().map_or(false, |(root, h)| *root == f || h.iter().any(|x| x.1 == f)) { self.t.hist = None; self.spawn_hist(f.clone()); }
+                // a file from another commit (history, blame) also selects that commit in the graph, with its details on the right
+                if let Src::Commit(h) = &s { if self.t.sel.as_deref() != Some(h.as_str()) {
+                    self.t.scroll_to = self.t.snap.commits.iter().position(|c| c.hash == *h); self.t.sel = Some(h.clone()); self.reload_files();
+                } }
                 let t = self.t.cur.as_ref().map(|c| c.tab); self.open_file(f, s, u, t)
             }
             Act::Run(n, op) => { if let Op::Ignore { patterns, .. } = &op { self.last_ignore = patterns.clone(); } self.run(n, op) }
@@ -627,7 +629,7 @@ impl App {
             Act::Reveal(name) => {
                 let hit = self.t.snap.commits.iter().position(|c| c.refs.iter().any(|r| r.replace("HEAD -> ", "").replace("tag: ", "") == name));
                 match hit { Some(i) => { let h = self.t.snap.commits[i].hash.clone(); self.select(Some(h)); self.t.scroll_to = Some(i); }
-                    None => self.popup = Some(info("Not loaded", vec![B::P("That branch tip is not among the commits shown (it may be hidden, or older than the latest 1000).".into())], false)) }
+                    None => self.popup = Some(info("Not loaded", vec![B::P("That branch tip is not among the commits shown (it may be hidden).".into())], false)) }
             }
             Act::Cleanup => self.spawn_cleanup(),
             Act::CloseFile => self.t.cur = None,
@@ -659,7 +661,6 @@ impl App {
             Act::Zoom(z) => { self.settings.zoom = ((self.settings.zoom + z).clamp(0.6, 2.0) * 20.0).round() / 20.0; apply_style(&self.ctx, &self.settings); self.settings.save(); }
             Act::PathMode(b) => self.path_mode = b,
             Act::SortToggle => self.sort_desc = !self.sort_desc,
-            Act::LoadMore => if !self.t.loading { self.t.loading = true; self.t.limit += PAGE * 2; self.spawn_load(); },
             Act::AllFiles(b) => { self.t.all_files = b; self.reload_files(); }
         }
     }
