@@ -1,4 +1,4 @@
-# Build and test on Windows, macOS (Apple Silicon) and Linux for every push and pull request
+# Build and test on Windows and Linux for every push and pull request (macOS runners are scarce: the release workflow still builds it)
 name: CI
 
 on:
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
