@@ -95,7 +95,7 @@ fn place_icon(p: &egui::Painter, c: Pos2, kind: char, fg: Color32) {
         'l' => { p.text(c, Align2::CENTER_CENTER, ic::PC, icon(12.0), fg); }
         'g' | 'a' => { // official logos, 64px RGBA baked from assets/*.svg, uploaded once
             let (key, raw): (&str, &[u8]) = if kind == 'g' { ("logo-github", include_bytes!("../../assets/github.rgba")) } else { ("logo-gitlab", include_bytes!("../../assets/gitlab.rgba")) };
-            let ctx = p.ctx(); let id = egui::Id::new(key);
+            let ctx = p.ctx(); let id = egui::Id::unique(key);
             let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
                 let t = ctx.load_texture(key, egui::ColorImage::from_rgba_unmultiplied([64, 64], raw), egui::TextureOptions::LINEAR);
                 ctx.data_mut(|d| d.insert_temp(id, t.clone())); t });

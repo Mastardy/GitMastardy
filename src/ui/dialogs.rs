@@ -1,8 +1,8 @@
-﻿use super::*;
+use super::*;
 
 // dims the app behind a dialog so the glass window reads as floating above it
 fn scrim(ctx: &egui::Context) {
-    ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("scrim"))).rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(90));
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("scrim"))).rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(90));
 }
 
 impl App {
@@ -43,7 +43,7 @@ impl App {
     pub(super) fn popup_ui(&mut self, ctx: &egui::Context) {
         let Some(mut p) = self.popup.take() else { return };
         let mut clicked: Option<&'static str> = None; let accent = self.settings.accent; scrim(ctx);
-        egui::Window::new(p.title.clone()).collapsible(false).resizable(true).default_width(520.0).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        egui::Window::new(if p.err { RichText::new(&p.title).color(DANGER) } else { RichText::new(&p.title) }).collapsible(false).resizable(true).default_width(520.0).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_max_width(560.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 for (i, b) in p.body.iter().enumerate() {

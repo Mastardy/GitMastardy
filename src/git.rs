@@ -137,7 +137,7 @@ pub struct Head { pub oid: String, pub branch: String, pub upstream: Option<Stri
 #[derive(Clone)]
 pub struct Sub { pub path: String, pub sha: String, pub state: char }
 #[derive(Clone, Default)]
-pub struct Details { pub hash: String, pub parents: Vec<String>, pub author: String, pub author_date: String, pub committer: String, pub committer_date: String, pub body: String }
+pub struct Details { pub parents: Vec<String>, pub author: String, pub author_date: String, pub committer: String, pub committer_date: String, pub body: String }
 #[derive(Default)]
 pub struct Snap { pub total: usize, pub subs: Vec<Sub>, pub commits: Vec<Commit>, pub refs: Vec<RefInfo>, pub remotes: Vec<String>, pub rkinds: Vec<(String, char)>, pub stashes: Vec<Stash>, pub status: Vec<Entry>, pub head: Head, pub error: String }
 #[derive(Clone)]
@@ -199,7 +199,7 @@ fn submodules(r: &str) -> Vec<Sub> { // " 1a2b3c path (describe)": first char is
 pub fn commit_details(r: &str, hash: &str) -> Option<Details> {
     let o = g(r, &["show", "-s", "--format=%H%x1f%P%x1f%an%x1f%aI%x1f%cn%x1f%cI%x1f%B", hash]).ok()?;
     let f: Vec<&str> = o.splitn(7, '\x1f').collect();
-    (f.len() == 7).then(|| Details { hash: f[0].into(), parents: f[1].split_whitespace().map(String::from).collect(), author: f[2].into(), author_date: f[3].into(), committer: f[4].into(), committer_date: f[5].into(), body: f[6].trim().to_string() })
+    (f.len() == 7).then(|| Details { parents: f[1].split_whitespace().map(String::from).collect(), author: f[2].into(), author_date: f[3].into(), committer: f[4].into(), committer_date: f[5].into(), body: f[6].trim().to_string() })
 }
 pub fn tree_files(r: &str, hash: &str) -> Vec<Entry> { // every file in the commit's snapshot ("View all files")
     g(r, &["ls-tree", "-r", "--name-only", "-z", hash]).unwrap_or_default().split('\0').filter(|s| !s.is_empty()).take(20000).map(|f| Entry { code: [' ', ' '], file: f.to_string() }).collect()

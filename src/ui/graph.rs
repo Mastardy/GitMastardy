@@ -94,7 +94,7 @@ impl App {
         // the coloured bars between graph and message double as the drag handle: pull it right to reveal more branch lanes, left to hide them (the dots never move)
         let sx = hr.left() + refw + self.gwv() + 4.0;
         let handle = Rect::from_min_max(Pos2::new(sx - 5.0, hr.top()), Pos2::new(sx + 5.0, ui.max_rect().bottom()));
-        let sr = ui.interact(handle, ui.id().with("refsplit"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        let sr = ui.interact(handle, ui.scope_id().with("refsplit"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
         if sr.dragged() { self.gw_user = (self.gwv() + sr.drag_delta().x).clamp(LANE_W, self.t.gw.max(LANE_W)); }
         let hot = sr.hovered() || sr.dragged();
         // lanes are hidden past the bar: darken the graph towards it so the cut reads as content going under
