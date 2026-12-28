@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
+mod forge;
 mod git;
 mod ui;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextStyle, Vec2};
+use forge::{Check, Ci, Comment, LineAt, Loaded, Pending, Pr, PrAct, Thread, Verdict};
 use git::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -198,6 +200,46 @@ mod layout_tests {
         let rows = to_rows(&h, false).0;
         assert_eq!(to_pairs(&rows), vec![(Some(0), Some(0)), (Some(1), Some(3)), (Some(2), None), (Some(4), Some(4)), (None, Some(5))]);
     }
+    #[test] fn line_patches() {
+        let r = std::env::temp_dir().join(format!("gm-lines-{}", std::process::id())); let _ = std::fs::remove_dir_all(&r); std::fs::create_dir_all(&r).unwrap();
+        let r = r.to_string_lossy().into_owned();
+        for a in [&["init", "-q"][..], &["config", "user.email", "t@t"], &["config", "user.name", "t"], &["config", "core.autocrlf", "false"]] { ga(&r, a).unwrap(); }
+        let f = std::path::Path::new(&r).join("f"); let read = || std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, "a\nb\nc\n").unwrap(); ga(&r, &["add", "f"]).unwrap(); ga(&r, &["commit", "-qm", "1"]).unwrap();
+        std::fs::write(&f, "a\nB\nc\nd\n").unwrap();
+        // pick the rows whose text is in `want` from a fresh diff and apply them
+        let apply = |staged: bool, want: &[&str], discard: bool| {
+            let (head, hunks) = parse_diff(&diff_text(&r, "f", None, staged, false, 3)); let rows = to_rows(&hunks, true).0;
+            let pick = |_: usize, r: &VRow| matches!(r, VRow::Line { t, .. } if want.contains(&t.as_str()));
+            let rev = discard || staged;
+            Op::ApplyHunk { patch: sub_patch(&head, &hunks, &rows, pick, rev).unwrap(), reverse: rev, index: staged || !discard, worktree: discard }.exec(&r).unwrap();
+        };
+        let index = || g(&r, &["show", ":f"]).unwrap();
+        apply(false, &["+d"], false); assert_eq!(index(), "a\nb\nc\nd\n");      // stage one added line, leave the b -> B change
+        apply(false, &["-b"], false); assert_eq!(index(), "a\nc\nd\n");          // stage only the removal of b, not the B that replaces it
+        apply(true, &["-b"], false); assert_eq!(index(), "a\nb\nc\nd\n");       // unstage it again
+        apply(false, &["-b", "+B"], true); assert_eq!(read(), "a\nb\nc\nd\n");  // discard b -> B from the working copy, keep d
+        apply(true, &["+d"], true); assert_eq!((index(), read()), ("a\nb\nc\n".into(), "a\nb\nc\n".into())); // discard staged d: gone from both
+        // a staged new file can still have single lines unstaged
+        std::fs::write(std::path::Path::new(&r).join("n"), "x\ny\n").unwrap(); ga(&r, &["add", "n"]).unwrap();
+        let (head, hunks) = parse_diff(&diff_text(&r, "n", None, true, false, 3)); let rows = to_rows(&hunks, true).0;
+        let pick = |_: usize, r: &VRow| matches!(r, VRow::Line { t, .. } if t == "+y");
+        Op::ApplyHunk { patch: sub_patch(&head, &hunks, &rows, pick, true).unwrap(), reverse: true, index: true, worktree: false }.exec(&r).unwrap();
+        assert_eq!(g(&r, &["show", ":n"]).unwrap(), "x\n");
+        // and a deleted file can have single removals staged
+        ga(&r, &["add", "n"]).unwrap(); ga(&r, &["commit", "-qm", "2"]).unwrap(); std::fs::remove_file(std::path::Path::new(&r).join("n")).unwrap();
+        let (head, hunks) = parse_diff(&diff_text(&r, "n", None, false, false, 3)); let rows = to_rows(&hunks, true).0;
+        let pick = |_: usize, r: &VRow| matches!(r, VRow::Line { t, .. } if t == "-x");
+        Op::ApplyHunk { patch: sub_patch(&head, &hunks, &rows, pick, false).unwrap(), reverse: false, index: true, worktree: false }.exec(&r).unwrap();
+        assert_eq!(g(&r, &["show", ":n"]).unwrap(), "y\n");
+        assert!(sub_patch("", &[], &[], |_, _| true, false).is_none());
+    }
+    #[test] fn changed_spans() {
+        let full = to_rows(&parse_diff("@@ -1,2 +1,2 @@\n-s = \"hello\";\n-abc\n+s = \"goodbye\";\n+xyz\n").1, false).0;
+        let sp = spans(&full, &to_pairs(&full));
+        assert_eq!(sp[&('-', "1".into())], (6, 11)); assert_eq!(sp[&('+', "1".into())], (6, 13)); // just hello / goodbye
+        assert!(!sp.contains_key(&('-', "2".into()))); // abc -> xyz has nothing in common
+    }
 }
 
 // ---------- file tree ----------
@@ -237,7 +279,8 @@ fn start_nums(h: &str) -> (i64, i64) { // "@@ -12,3 +14,4 @@" -> (12, 14)
     let num = |s: &str| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(1);
     let o = h.split(" -").nth(1).map(num).unwrap_or(1); let w = h.split(" +").nth(1).map(num).unwrap_or(1); (o, w)
 }
-#[derive(Clone, PartialEq)] enum Src { Unstaged, Staged, Commit(String) }
+#[derive(Clone, PartialEq)] enum Src { Unstaged, Staged, Commit(String), Pr(String, String) } // Pr: from, to
+impl Src { fn rev(&self) -> Option<&str> { match self { Src::Commit(h) | Src::Pr(_, h) => Some(h), _ => None } } }
 #[derive(Clone, Copy, PartialEq)] enum Tab { Diff, File }
 #[derive(Clone, Copy, PartialEq)] enum DMode { Hunk, Inline, Split }
 // the working copy being edited in File view; `saved` is what is on disk
@@ -246,8 +289,36 @@ struct Cur {
     file: String, src: Src, untracked: bool, tab: Tab, diff: String, text: String, head: String, hunks: Vec<Hunk>, rows: Vec<VRow>, maxlen: usize,
     full: Vec<VRow>, pairs: Vec<(Option<usize>, Option<usize>)>, // whole file with changes inline; and side by side as (old, new) indexes into `full`
     edit: Option<Edit>, jump: Option<usize>, at: Option<usize>, off: f32, // row to scroll to; the change last jumped to; scroll offset last frame
+    spans: HashMap<(char, String), (usize, usize)>, // per modified line (by line_key), the chars of `t` that actually changed
+    picked: BTreeSet<(char, String)>, anchor: Option<usize>, // lines picked for a line-level stage/unstage/discard (see line_key); the view row a shift-click range starts at
 }
-fn blame_key(c: &Cur) -> String { format!("{}\0{}", c.file, if let Src::Commit(h) = &c.src { h.as_str() } else { "" }) }
+impl Cur {
+    // a modified line is a removal and an addition facing each other in the split view: they are picked together, never half
+    fn with_partners(&self, mut keys: Vec<(char, String)>) -> Vec<(char, String)> {
+        for &(l, r) in &self.pairs { if let (Some(l), Some(r)) = (l, r) && l != r && let (Some(a), Some(b)) = (line_key(&self.full[l]), line_key(&self.full[r])) {
+            if keys.contains(&a) != keys.contains(&b) { keys.push(if keys.contains(&a) { b } else { a }); }
+        } }
+        keys
+    }
+    fn hunk_of(&self, key: &(char, String)) -> Option<usize> { // the hunk a changed line belongs to
+        let mut h = None;
+        for r in &self.rows { match r { VRow::Hunk(n) => h = Some(*n), _ if line_key(r).as_ref() == Some(key) => return h, _ => {} } }
+        None
+    }
+    fn is_new(&self) -> bool { self.untracked || self.head.contains("\nnew file mode") } // its lines can't be discarded, only the whole file deleted
+    // the pickable lines on view row j of mode m; in Split, side 0 or 1 alone, or both
+    fn keys_at(&self, m: DMode, j: usize, side: Option<usize>) -> Vec<(char, String)> {
+        let at = |i: Option<usize>, v: &[VRow]| i.and_then(|i| v.get(i)).and_then(line_key);
+        match m {
+            DMode::Hunk => at(Some(j), &self.rows).into_iter().collect(),
+            DMode::Inline => at(Some(j), &self.full).into_iter().collect(),
+            DMode::Split => self.pairs.get(j).map_or(vec![], |&(l, r)| [l, r].into_iter().enumerate().filter(|(s, _)| side.is_none_or(|x| x == *s)).filter_map(|(_, i)| at(i, &self.full)).collect()),
+        }
+    }
+}
+// a changed line by its number on its own side, the same in every view: ('-', old number) or ('+', new number)
+fn line_key(r: &VRow) -> Option<(char, String)> { match r { VRow::Line { k: '-', a, .. } => Some(('-', a.clone())), VRow::Line { k: '+', b, .. } => Some(('+', b.clone())), _ => None } }
+fn blame_key(c: &Cur) -> String { format!("{}\0{}", c.file, c.src.rev().unwrap_or("")) }
 fn to_rows(hunks: &[Hunk], heads: bool) -> (Vec<VRow>, usize) {
     let (mut rows, mut maxlen) = (vec![], 0);
     for (n, h) in hunks.iter().enumerate() {
@@ -259,6 +330,46 @@ fn to_rows(hunks: &[Hunk], heads: bool) -> (Vec<VRow>, usize) {
         }
     }
     (rows, maxlen)
+}
+// a modified line (a removal facing an addition) has only its middle changed: between the longest common start and end of the two.
+// shortcut: one changed range per line, not a word-by-word diff; two separate edits on one line mark everything between them
+fn spans(full: &[VRow], pairs: &[(Option<usize>, Option<usize>)]) -> HashMap<(char, String), (usize, usize)> {
+    let mut out = HashMap::new();
+    for &(l, r) in pairs { if let (Some(l), Some(r)) = (l, r) && l != r && let (VRow::Line { t: a, .. }, VRow::Line { t: b, .. }) = (&full[l], &full[r]) {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().skip(1).collect(), b.chars().skip(1).collect()); // skip the +/- column
+        let p = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let s = a[p..].iter().rev().zip(b[p..].iter().rev()).take_while(|(x, y)| x == y).count();
+        if p + s == 0 { continue; } // nothing in common: the whole line changed, its colour already says so
+        if let (Some(ka), Some(kb)) = (line_key(&full[l]), line_key(&full[r])) { out.insert(ka, (p + 1, a.len() - s + 1)); out.insert(kb, (p + 1, b.len() - s + 1)); }
+    } }
+    out
+}
+// a patch of only the picked +/- lines (picked(hunk, row)); an unpicked one becomes context when the side the patch applies to has it, else drops out.
+// forward patches apply to the old side (it has the '-' lines), reversed ones to the new side (it has the '+' lines)
+fn sub_patch(head: &str, hunks: &[Hunk], rows: &[VRow], picked: impl Fn(usize, &VRow) -> bool, reverse: bool) -> Option<String> {
+    let (mut parts, mut kept, mut partial): (Vec<(usize, Vec<String>, bool)>, bool, bool) = (vec![], true, false);
+    for r in rows { match r {
+        VRow::Hunk(n) => parts.push((*n, vec![], false)),
+        VRow::Line { k, t, .. } => { let Some(p) = parts.last_mut() else { continue };
+            let pick = matches!(k, '+' | '-') && picked(p.0, r); partial |= matches!(k, '+' | '-') && !pick;
+            let l = match k {
+                '+' | '-' if pick => { p.2 = true; Some(t.clone()) }
+                '+' if !reverse => None, '-' if reverse => None,
+                '+' | '-' => Some(format!(" {}", &t[1..])),
+                '\\' => kept.then(|| t.clone()), // "no newline at end of file" belongs to the line before it
+                _ => Some(t.clone()),
+            };
+            kept = l.is_some(); p.1.extend(l);
+        }
+    } }
+    let body: String = parts.iter().filter(|p| p.2).map(|(n, l, _)| format!("{}\n{}\n", hunks[*n].h, l.join("\n"))).collect();
+    (!body.is_empty()).then(|| format!("{}{body}", if partial { as_change(head) } else { head.to_string() }))
+}
+// part of a new or deleted file's patch is a plain change: git refuses a "new file" that keeps old lines, or a "deleted file" that keeps some
+fn as_change(head: &str) -> String {
+    let other = |p: &str, from: &str, to: &str| head.lines().find_map(|l| l.strip_prefix(p)).map_or(String::new(), |s| s.replacen(from, to, 1));
+    head.lines().filter(|l| !l.starts_with("new file mode") && !l.starts_with("deleted file mode")).map(|l| match l {
+        "--- /dev/null" => format!("--- {}\n", other("+++ ", "b/", "a/")), "+++ /dev/null" => format!("+++ {}\n", other("--- ", "a/", "b/")), _ => format!("{l}\n") }).collect()
 }
 // side by side: context lines face themselves, a run of removals faces the additions right after it
 fn to_pairs(rows: &[VRow]) -> Vec<(Option<usize>, Option<usize>)> {
@@ -283,7 +394,7 @@ enum B { P(String), Li(String), Pre(String), Weak(String) }
 #[derive(Clone, Copy, PartialEq)] enum St { Norm, Pri, Danger }
 struct Btn { key: &'static str, label: String, st: St }
 #[derive(Clone)] enum NameKind { Branch(Option<String>), Tag(String), Rename(String) }
-enum PK { Info, Confirm(&'static str, Op), Name(NameKind), Diverged, NoUpstream, Rejected(bool), ReallyForce, Conflict, UnrelatedMerge(String), Unmerged(String), InProgress, Tracked(Vec<String>), Cleanup, CleanupSure(String), OpenPath, Unsaved(Box<Act>) }
+enum PK { Info, Confirm(&'static str, Op), Name(NameKind), Diverged, NoUpstream, Rejected(bool), ReallyForce, Conflict, UnrelatedMerge(String), Unmerged(String), InProgress, Tracked(Vec<String>), Cleanup, CleanupSure(String), OpenPath, Unsaved(Box<Act>), Ssh, Login(String) }
 struct Popup { title: String, err: bool, body: Vec<B>, input: Option<String>, btns: Vec<Btn>, kind: PK }
 fn btn(key: &'static str, label: impl Into<String>, st: St) -> Btn { Btn { key, label: label.into(), st } }
 fn confirm(title: &str, body: Vec<B>, label: &str, name: &'static str, op: Op) -> Popup {
@@ -293,27 +404,38 @@ fn info(title: &str, body: Vec<B>, err: bool) -> Popup { Popup { title: title.in
 
 enum Act {
     Select(Option<String>), OpenFile(String, Src, bool), Run(&'static str, Op), Popup(Popup), Name(NameKind), Copy(String),
-    Dir(String), Sec(String), Reveal(String), Cleanup, CloseFile, Tab(Tab), Hunk(usize), Reload,
+    Dir(String), Sec(String), Reveal(String), Cleanup, CloseFile, Tab(Tab), Reload,
+    Patch { hunk: Option<usize>, discard: bool }, Pick(usize, Option<usize>, bool), Unpick, // hunk None: the picked lines; Pick(view row, split side, shift held)
     OpenRepo(String), NewTab, SwitchTab(usize), CloseTab(usize), ToggleHide(String), ShowAll, Undo, Redo,
     SearchOpen, SearchStep(i32), SearchClose, Zoom(f32), PathMode(bool), SortToggle, AllFiles(bool), AskOpen, AskPath, Terminal,
     DiffMode(DMode), Blame(bool), History(bool), Wrap(bool), EditWorking, Save,
+    PrLoad(String, bool), PrClosed(String, bool), PrOpen(Box<Pr>), PrNew(String), PrClose, LineNote(LineAt), Reply(Thread), Unreview(String, usize), Browse(String), // PrLoad(remote, sign in first)
 }
-enum Msg { Snap(String, Snap), Done(String, &'static str, R, Snap), Cleanup(String, CleanupInfo), Blame(String, String, Vec<Blame>), Hist(String, String, Vec<(Commit, String)>) }
+enum Msg { Snap(String, Snap), Done(String, &'static str, R, Snap), Cleanup(String, CleanupInfo), Blame(String, String, Vec<Blame>), Hist(String, String, Vec<(Commit, String)>), SshTest(R),
+    Prs { repo: String, remote: String, closed: bool, signed_in: bool, res: R<Vec<Pr>> }, Pr(String, Box<Pr>, R<Loaded>), Checks(String, Box<Pr>, R<Vec<Check>>) }
 struct Toast { msg: String, err: bool, at: Instant }
 
 // ---------- per-repository state (one per tab) ----------
 #[derive(Clone, PartialEq)] struct Pos { branch: Option<String>, hash: String }
 #[derive(Default)] struct Search { open: bool, text: String, matches: Vec<usize>, idx: usize }
+// what the main panel shows when no file is open
+#[derive(Default)] enum Page { #[default] Graph, Pr(Box<PrPage>), NewPr }
+#[derive(Clone)] struct PrPage { pr: Pr, loading: bool, err: Option<GErr>, files: Option<R<(String, Vec<Entry>)>>, comments: Option<R<Vec<Comment>>>, checks: Option<R<Vec<Check>>>, login: bool, checked: Instant, asking: bool } // checked, asking: about the checks
+struct LineNote { pr: Pr, at: Option<LineAt>, to: Option<Thread>, text: String } // being written: a comment on a line of the diff, or a reply to a conversation
+#[derive(Default)] struct PrList { res: Option<R<Vec<Pr>>>, loading: bool, closed: bool }
+#[derive(Default)] struct PrForm { remote: String, branch: String, target: String, title: String, body: String, draft: bool }
 struct RepoState {
     repo: String, snap: Snap, lanes: Vec<Lane>, gw: f32, sel: Option<String>, files: Vec<Entry>, details: Option<Details>, cur: Option<Cur>, msg: String, desc: String, amend: bool,
     scroll_to: Option<usize>, collapsed: HashSet<String>, hidden: HashSet<String>, undo: Vec<Pos>, redo: Vec<Pos>, pending: Option<Pos>, skip_record: bool,
     search: Search, all_files: bool, filter: String,
     blame: Option<(String, Vec<Blame>)>, hist: Option<(String, Vec<(Commit, String)>)>, // keyed by blame_key / the file the history was opened on
+    page: Page, prs: HashMap<String, PrList>, form: PrForm, drafts: HashMap<(String, u64), String>, sent: Option<Pr>, note: Option<LineNote>, // per remote; unsent comments per pull request, and the one being sent
 }
 impl RepoState {
     fn new(repo: String) -> Self {
         RepoState { repo, snap: Snap::default(), lanes: vec![], gw: 40.0, sel: None, files: vec![], details: None, cur: None, msg: String::new(), desc: String::new(), amend: false, scroll_to: None,
-            collapsed: HashSet::new(), hidden: HashSet::new(), undo: vec![], redo: vec![], pending: None, skip_record: false, search: Search::default(), all_files: false, filter: String::new(), blame: None, hist: None }
+            collapsed: HashSet::new(), hidden: HashSet::new(), undo: vec![], redo: vec![], pending: None, skip_record: false, search: Search::default(), all_files: false, filter: String::new(), blame: None, hist: None,
+            page: Page::Graph, prs: HashMap::new(), form: PrForm::default(), drafts: HashMap::new(), sent: None, note: None }
     }
     fn pos(&self) -> Pos { let h = &self.snap.head; Pos { branch: if h.branch.starts_with('(') { None } else { Some(h.branch.clone()) }, hash: h.oid.clone() } }
 }
@@ -324,6 +446,8 @@ struct App {
     settings: Settings, show_settings: bool, open_secs: HashSet<String>, ctx: egui::Context, last_ignore: Vec<String>,
     job: Option<Arc<Job>>, busy_net: bool, cancelling: bool, path_mode: bool, sort_desc: bool, split: f32, gw_user: f32, term: Option<ui::term::Term>,
     dmode: DMode, blame_on: bool, hist_on: bool, wrap: bool, // wrap: long lines in the file and diff views wrap instead of scrolling sideways
+    reviews: HashMap<String, Vec<Pending>>, // line comments waiting for their review to be sent, by pull request address
+    focused: bool, // the window had focus last frame: coming back to it reloads, files may have changed meanwhile
 }
 
 fn menu_item(ui: &mut egui::Ui, label: impl Into<String>, on: bool, danger: bool) -> bool {
@@ -332,9 +456,12 @@ fn menu_item(ui: &mut egui::Ui, label: impl Into<String>, on: bool, danger: bool
 }
 fn plain_hint(m: &str) -> &'static str {
     if m.contains("would be overwritten") || m.contains("commit your changes or stash") { "You have uncommitted changes that would be overwritten. Commit or Stash them, then try again." }
-    else if m.contains("Authentication failed") || m.contains("could not read Username") || m.contains("Permission denied (publickey)") { "Git could not authenticate with the remote. Check your credentials (run the same command once in a terminal to log in)." }
+    else if m.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") { "The remote's SSH host key changed since you last connected, so git refused to connect. If you trust the change, remove the old entry with: ssh-keygen -R <host>" }
+    else if ssh_trouble(m) { "The remote did not accept an SSH key from this computer. Set up an SSH key and add it to your account. If your key has a passphrase, add it to ssh-agent first (ssh-add)." }
+    else if m.contains("Authentication failed") || m.contains("could not read Username") { "Git could not authenticate with the remote. Check your credentials (run the same command once in a terminal to log in)." }
     else if m.contains("Could not resolve host") || m.contains("unable to access") { "The remote could not be reached. Check your network connection and the remote URL." } else { "" }
 }
+fn ssh_trouble(m: &str) -> bool { !m.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") && (m.contains("Permission denied (publickey") || m.contains("Host key verification failed")) }
 fn cap(s: &str) -> String { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }
 // a path as people type or paste it: quotes, "~/" for home, and "\ " from dragging a folder into a macOS/Linux terminal
 fn typed_path(p: &str, home: Option<&str>) -> String {
@@ -360,7 +487,8 @@ impl App {
         let t = states[act].take().unwrap();
         let (tx, rx) = channel();
         let a = App { t, parked: states, act, recent, popup: None, toasts: vec![], busy: None, tx, rx, settings, show_settings: false,
-            open_secs: ["LOCAL", "REMOTE", "STASHES", "SUBMODULES"].iter().map(|s| s.to_string()).collect(), ctx: ctx.clone(), last_ignore: vec![], job: None, busy_net: false, cancelling: false, path_mode: true, sort_desc: false, split: 0.5, gw_user: 0.0, term: None, dmode: DMode::Hunk, blame_on: false, hist_on: false, wrap: true };
+            open_secs: ["LOCAL", "REMOTE", "STASHES", "SUBMODULES"].iter().map(|s| s.to_string()).collect(), ctx: ctx.clone(), last_ignore: vec![], job: None, busy_net: false, cancelling: false, path_mode: true, sort_desc: false, split: 0.5, gw_user: 0.0, term: None, dmode: DMode::Hunk, blame_on: false, hist_on: false, wrap: true, focused: true,
+            reviews: forge::reviews_from(&std::fs::read_to_string(cfg_dir().join("reviews.json")).unwrap_or_default()) };
         a.spawn_load(); a
     }
     // ----- tabs -----
@@ -401,14 +529,14 @@ impl App {
     fn run(&mut self, name: &'static str, op: Op) {
         if self.busy.is_some() || self.t.repo.is_empty() { return; }
         self.busy = Some(name); self.busy_net = op.is_net(); self.cancelling = false;
-        self.t.pending = if matches!(op, Op::Commit(_) | Op::Amend(_) | Op::Merge { .. } | Op::Rebase(_) | Op::CherryPick(_) | Op::Revert(_) | Op::Reset { .. } | Op::Pull(_) | Op::Checkout { .. } | Op::CheckoutCommit(_) | Op::Branch { .. }) { Some(self.t.pos()) } else { None };
+        self.t.pending = if matches!(op, Op::Commit(_) | Op::Amend(_) | Op::Merge { .. } | Op::Rebase(_) | Op::CherryPick(_) | Op::Revert(_) | Op::Reset { .. } | Op::Pull(_) | Op::Checkout { .. } | Op::CheckoutCommit(_) | Op::Branch { .. } | Op::PrCheckout(_)) { Some(self.t.pos()) } else { None };
         let job = Job::new(if op.is_net() { Some(NET_TIMEOUT) } else { None }); self.job = Some(job.clone());
         let (tx, repo, hidden, ctx) = (self.tx.clone(), self.t.repo.clone(), self.t.hidden.iter().cloned().collect::<Vec<_>>(), self.ctx.clone());
         std::thread::spawn(move || { let res = with_job(job, || op.exec(&repo)); let snap = Snap::load(&repo, &hidden); let _ = tx.send(Msg::Done(repo, name, res, snap)); ctx.request_repaint(); });
     }
     // blame and file history can take a while on big repos: load them off the UI thread, keep showing the old data meanwhile
     fn spawn_blame(&self) {
-        let Some(c) = &self.t.cur else { return }; let hash = if let Src::Commit(h) = &c.src { Some(h.clone()) } else { None };
+        let Some(c) = &self.t.cur else { return }; let hash = c.src.rev().map(String::from);
         let (tx, repo, ctx, file, key) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone(), c.file.clone(), blame_key(c));
         std::thread::spawn(move || { let b = blame(&repo, &file, hash.as_deref()); let _ = tx.send(Msg::Blame(repo, key, b)); ctx.request_repaint(); });
     }
@@ -416,6 +544,50 @@ impl App {
         let (tx, repo, ctx) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone());
         std::thread::spawn(move || { let h = file_history(&repo, &file); let _ = tx.send(Msg::Hist(repo, file, h)); ctx.request_repaint(); });
     }
+    // pull requests. These run beside other work, never open a login window unless asked to, and give up like any network operation
+    fn spawn_prs(&mut self, remote: String, sign_in: bool) {
+        let Some(f) = self.t.snap.forges.iter().find(|f| f.remote == remote).cloned() else { return };
+        let list = self.t.prs.entry(remote.clone()).or_default(); list.loading = true; let closed = list.closed;
+        let (tx, repo, ctx) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = with_job(Job::new(Some(NET_TIMEOUT)), || { let f = forge::resolve(&f)?; if sign_in { forge::sign_in(&repo, &f)?; } forge::list(&repo, &f, closed) });
+            let _ = tx.send(Msg::Prs { repo, remote, closed, signed_in: sign_in, res }); ctx.request_repaint();
+        });
+    }
+    fn spawn_pr(&mut self) {
+        let Page::Pr(p) = &mut self.t.page else { return }; p.loading = true;
+        let (tx, repo, ctx, pr) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone(), p.pr.clone());
+        std::thread::spawn(move || { let r = with_job(Job::new(Some(NET_TIMEOUT)), || forge::load(&repo, &pr)); let _ = tx.send(Msg::Pr(repo, Box::new(pr), r)); ctx.request_repaint(); });
+    }
+    // while checks run (or may be about to start), ask again now and then. Rarely without a login: GitHub then allows 60 requests an hour
+    fn watch_checks(&mut self) {
+        let Page::Pr(p) = &mut self.t.page else { return }; let Some(Ok(v)) = &p.checks else { return };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let wait = v.iter().any(|c| c.state == Ci::Running) || v.is_empty() && epoch(&p.pr.updated).is_some_and(|t| now - t < 600);
+        if !wait || p.loading || p.asking || p.pr.state != "open" { return; }
+        let left = Duration::from_secs(if p.login { 30 } else { 300 }).saturating_sub(p.checked.elapsed());
+        if !left.is_zero() { self.ctx.request_repaint_after(left); return; }
+        p.asking = true; let (tx, repo, ctx, pr) = (self.tx.clone(), self.t.repo.clone(), self.ctx.clone(), p.pr.clone());
+        std::thread::spawn(move || { let r = with_job(Job::new(Some(NET_TIMEOUT)), || forge::recheck(&repo, &pr)); let _ = tx.send(Msg::Checks(repo, Box::new(pr), r)); ctx.request_repaint(); });
+    }
+    fn save_reviews(&mut self) {
+        let _ = std::fs::create_dir_all(cfg_dir());
+        if let Err(e) = std::fs::write(cfg_dir().join("reviews.json"), forge::reviews_text(&self.reviews)) { self.toast(format!("Your unsent review could not be saved to disk: {e}"), true); }
+    }
+    // the comments that sit on a line of the open pull request's current version, with the unsent ones of the review being written
+    fn line_comments(&self) -> Vec<Comment> {
+        let Page::Pr(p) = &self.t.page else { return vec![] };
+        let mut v: Vec<Comment> = p.comments.iter().flatten().flatten().filter(|c| c.on.is_some()).cloned().collect();
+        for q in self.reviews.get(&p.pr.url()).into_iter().flatten().filter(|q| q.head == p.pr.head) {
+            v.push(Comment { author: "You (not sent yet)".into(), date: String::new(), body: q.text.clone(), verb: "", at: String::new(), on: Some((q.at.file.clone(), q.at.key())), thread: None });
+        }
+        v
+    }
+    fn on_line(&self, at: &LineAt) -> Vec<Comment> { // an unchanged line can have comments made on the old side too
+        self.line_comments().into_iter().filter(|c| c.on.as_ref().is_some_and(|(f, l)| *f == at.file && (*l == at.key() || l.0 == '-' && at.old.is_some_and(|o| o.to_string() == l.1)))).collect()
+    }
+    // every tab showing this repository, so an answer that arrives after switching tabs is not lost
+    fn states(&mut self, repo: &str) -> impl Iterator<Item = &mut RepoState> { std::iter::once(&mut self.t).chain(self.parked.iter_mut().flatten()).filter(move |s| s.repo == repo) }
     fn dirty(&self) -> bool { self.t.cur.as_ref().and_then(|c| c.edit.as_ref()).map_or(false, |e| e.buf != e.saved) }
     // write the edit buffer to disk; false (and an error shown) if that failed, so nothing is closed on top of it
     fn save_file(&mut self) -> bool {
@@ -437,10 +609,17 @@ impl App {
                 Msg::Done(repo, name, res, s) => {
                     self.busy = None; self.job = None; self.cancelling = false;
                     let here = repo == self.t.repo; if here { self.apply_snap(s); }
+                    if here && self.busy_net { // it may have changed the pull requests already on screen
+                        for rm in self.t.prs.keys().cloned().collect::<Vec<_>>() { self.spawn_prs(rm, false); }
+                        self.spawn_pr();
+                    }
                     match res {
                         Ok(o) => {
                             if here {
                                 if name == "Commit" { self.t.msg.clear(); self.t.desc.clear(); self.t.amend = false; }
+                                if name == "Create pull request" { self.t.form = PrForm::default(); self.t.page = Page::Graph; }
+                                if name == "Comment on line" { self.t.note = None; }
+                                if let Some(pr) = self.t.sent.take() { self.t.drafts.remove(&(pr.forge.remote.clone(), pr.num)); if self.reviews.remove(&pr.url()).is_some() { self.save_reviews(); } }
                                 let before = self.t.pending.take();
                                 if self.t.skip_record { self.t.skip_record = false; }
                                 else if let Some(b) = before { if b != self.t.pos() { self.t.undo.push(b); self.t.redo.clear(); } }
@@ -448,13 +627,34 @@ impl App {
                             self.toast(if o.is_empty() { format!("{name}: done") } else { o.chars().take(300).collect() }, false);
                             if name == "Cleanup" { self.spawn_cleanup(); }
                         }
-                        Err(e) => { self.t.pending = None; self.t.skip_record = false;
+                        Err(e) => { self.t.pending = None; self.t.sent = None; self.t.skip_record = false;
                             if e.code == "cancelled" { self.toast(format!("Cancelled: {name}"), false); } else { self.show_err(e); } }
                     }
                 }
                 Msg::Cleanup(repo, c) => if repo == self.t.repo { self.cleanup_popup(c); },
                 Msg::Blame(repo, key, b) => if repo == self.t.repo { self.t.blame = Some((key, b)); },
                 Msg::Hist(repo, file, h) => if repo == self.t.repo { self.t.hist = Some((file, h)); },
+                Msg::Prs { repo, remote, closed, signed_in, res } => {
+                    for t in self.states(&repo) { if let Some(l) = t.prs.get_mut(&remote).filter(|l| l.closed == closed) { l.loading = false; l.res = Some(res.clone()); } }
+                    if signed_in && repo == self.t.repo { match res { // asked for by a click, maybe far from the sidebar: say how it went, and load what was waiting for it
+                        Ok(_) => { self.toast("Signed in".into(), false); self.spawn_pr(); }
+                        Err(e) => self.popup = Some(info("Could not sign in", vec![B::P(e.msg)], true)),
+                    } }
+                }
+                Msg::Pr(repo, pr, res) => for t in self.states(&repo) {
+                    let Page::Pr(p) = &mut t.page else { continue }; if (p.pr.num, &p.pr.forge) != (pr.num, &pr.forge) { continue; }
+                    p.loading = false;
+                    match res.clone() { Ok(l) => { p.err = None; p.pr = l.pr; p.files = Some(l.files); p.comments = Some(l.comments); p.checks = Some(l.checks); p.login = l.login; p.checked = Instant::now(); } Err(e) => p.err = Some(e) }
+                },
+                Msg::Checks(repo, pr, res) => for t in self.states(&repo) {
+                    let Page::Pr(p) = &mut t.page else { continue }; if (p.pr.num, &p.pr.forge) != (pr.num, &pr.forge) { continue; }
+                    p.asking = false; p.checked = Instant::now(); if p.pr.head == pr.head && let Ok(v) = &res { p.checks = Some(Ok(v.clone())); } // a failed try keeps what is shown and goes again later
+                },
+                Msg::SshTest(r) => self.popup = Some(match r {
+                    Ok(m) => info("Connected to GitHub", vec![B::P("GitHub accepts this computer's SSH key.".into()), B::Weak(m)], false),
+                    Err(e) => Popup { btns: vec![btn("ssh", "Back to SSH key", St::Pri), btn("", "Close", St::Norm)], ..info("GitHub did not accept the key", vec![
+                        B::P("Add your public key to GitHub (Settings > SSH and GPG keys), then test again. If the key has a passphrase, add it to ssh-agent first (ssh-add).".into()), B::Pre(e.msg)], true) },
+                }),
             }
         }
     }
@@ -471,11 +671,13 @@ impl App {
         if let Some(c) = &self.t.cur { // keep the viewer open if the file is still where it was
             let st = &self.t.snap.status;
             // a file being edited stays open even with no changes left; a commit's file stays until the selection changes (select() closes it)
-            let alive = match &c.src { Src::Unstaged => c.edit.is_some() || st.iter().any(|e| e.file == c.file && e.unstaged()), Src::Staged => st.iter().any(|e| e.file == c.file && e.staged()), Src::Commit(_) => true };
+            let alive = match &c.src { Src::Unstaged => c.edit.is_some() || st.iter().any(|e| e.file == c.file && e.unstaged()), Src::Staged => st.iter().any(|e| e.file == c.file && e.staged()), Src::Commit(_) | Src::Pr(..) => true };
             if alive {
                 let (f, s, u, tb) = (c.file.clone(), c.src.clone(), c.untracked, c.tab); let keep = if self.dirty() { self.t.cur.take().and_then(|c| c.edit) } else { None };
+                let picks = self.t.cur.as_mut().map(|c| (std::mem::take(&mut c.diff), std::mem::take(&mut c.picked), c.anchor));
                 self.open_file(f, s, u, Some(tb));
                 if let (Some(k), Some(c)) = (keep, &mut self.t.cur) { c.edit = Some(k); } // never drop unsaved typing on a refresh
+                if let (Some((d, p, a)), Some(c)) = (picks, &mut self.t.cur) { if c.diff == d { c.picked = p; c.anchor = a; } } // picked lines survive a refresh that changed nothing here
             } else { self.t.cur = None; }
         }
     }
@@ -490,18 +692,19 @@ impl App {
         if let Some(c) = self.t.snap.commits.iter().find(|c| c.hash == h) { return Some((c.subject.clone(), c.author.clone())); }
         self.t.snap.stashes.iter().find(|s| s.hash == h).map(|s| (s.msg.clone(), s.rf.clone()))
     }
-    fn select(&mut self, h: Option<String>) { self.t.sel = h; self.t.cur = None; self.reload_files(); }
+    fn select(&mut self, h: Option<String>) { self.t.page = Page::Graph; self.t.sel = h; self.t.cur = None; self.reload_files(); }
     fn open_file(&mut self, file: String, src: Src, untracked: bool, tab: Option<Tab>) {
-        let repo = &self.t.repo; let hash = if let Src::Commit(h) = &src { Some(h.as_str()) } else { None };
-        let diff = diff_text(repo, &file, hash, src == Src::Staged, untracked, 3); let text = file_text(repo, &file, hash);
+        let repo = &self.t.repo; let range = if let Src::Pr(a, b) = &src { Some(format!("{a}..{b}")) } else { None }; let hash = src.rev(); let of = range.as_deref().or(hash);
+        let diff = diff_text(repo, &file, of, src == Src::Staged, untracked, 3); let text = file_text(repo, &file, hash);
         let (head, hunks) = parse_diff(&diff); let (rows, mut maxlen) = to_rows(&hunks, true);
-        let full = to_rows(&parse_diff(&diff_text(repo, &file, hash, src == Src::Staged, untracked, 1_000_000)).1, false).0; let pairs = to_pairs(&full);
+        let full = to_rows(&parse_diff(&diff_text(repo, &file, of, src == Src::Staged, untracked, 1_000_000)).1, false).0; let pairs = to_pairs(&full);
         maxlen = maxlen.max(text.lines().map(|l| l.chars().count()).max().unwrap_or(0));
         // only the working copy is editable, and only real UTF-8 text: saving a lossy decode would corrupt the file
         let path = std::path::Path::new(repo).join(&file);
         let edit = (src == Src::Unstaged).then(|| std::fs::read(&path).ok()).flatten().filter(|b| b.len() <= 2 * 1024 * 1024 && !b.contains(&0))
             .and_then(|b| String::from_utf8(b).ok()).map(|t| { let crlf = t.contains("\r\n") && t.matches("\r\n").count() == t.matches('\n').count(); /* mixed endings stay as they are */ let t = if crlf { t.replace("\r\n", "\n") } else { t }; Edit { buf: t.clone(), saved: t, crlf } });
-        self.t.cur = Some(Cur { file, src, untracked, tab: tab.unwrap_or(Tab::Diff), diff, text, head, hunks, rows, maxlen, full, pairs, edit, jump: None, at: None, off: 0.0 });
+        self.t.cur = Some(Cur { file, src, untracked, tab: tab.unwrap_or(Tab::Diff), diff, text, head, hunks, rows, maxlen, full, pairs, edit, jump: None, at: None, off: 0.0, spans: HashMap::new(), picked: BTreeSet::new(), anchor: None });
+        if let Some(c) = &mut self.t.cur { c.spans = spans(&c.full, &c.pairs); }
         if self.blame_on { self.spawn_blame(); }
     }
     fn refresh_search(&mut self) {
@@ -547,14 +750,33 @@ impl App {
                 body: vec![B::P(e.msg.clone()), B::P("Delete it anyway?".into())], btns: vec![btn("go", "Force delete", St::Danger), btn("", "Cancel", St::Norm)] },
             "inprogress" => Popup { title: format!("{} in progress", cap(&e.op)), err: true, input: None, kind: PK::InProgress, body: vec![B::P(e.msg.clone())],
                 btns: vec![btn("continue", "Continue", St::Pri), btn("abort", "Abort", St::Danger), btn("", "Close", St::Norm)] },
+            "login" => Popup { title: "Sign in needed".into(), err: false, input: None, kind: PK::Login(e.name.clone()),
+                body: vec![B::P(e.msg.clone()), B::Weak("Git's credential helper asks for the login and keeps it. Then do this again.".into())], btns: vec![btn("go", "Sign in", St::Pri), btn("", "Cancel", St::Norm)] },
             "trackedignored" => Popup { title: "Already tracked".into(), err: false, input: None, kind: PK::Tracked(self.last_ignore.clone()),
                 body: vec![B::P(format!("Added to .gitignore, but {} file(s) matching it are already committed, and git keeps tracking those:", e.files.len())),
                     B::Pre(e.files.iter().take(50).cloned().collect::<Vec<_>>().join("\n") + &if e.files.len() > 50 { format!("\n... and {} more", e.files.len() - 50) } else { String::new() }),
                     B::P("Stop tracking removes them from git (the files stay on your disk). Commit afterwards to remove them from the repository.".into())],
                 btns: vec![btn("go", "Stop tracking", St::Pri), btn("", "Leave them tracked", St::Norm)] },
-            _ => { let h = plain_hint(&e.msg); let mut body = vec![]; if !h.is_empty() { body.push(B::P(h.into())); } body.push(B::Pre(e.msg.clone())); info("Git error", body, true) }
+            _ => {
+                let h = plain_hint(&e.msg); let mut body = vec![]; if !h.is_empty() { body.push(B::P(h.into())); } body.push(B::Pre(e.msg.clone()));
+                let mut p = info("Git error", body, true);
+                if ssh_trouble(&e.msg) { p.btns = vec![btn("ssh", "Set up SSH key", St::Pri), btn("", "Close", St::Norm)]; }
+                p
+            }
         };
         self.popup = Some(p);
+    }
+    // SSH key: show this computer's public key to add to GitHub, or create one
+    fn ssh_popup(&mut self) {
+        let (body, btns) = match public_key() {
+            Some((file, key)) => (vec![B::P(format!("Your public key ({file} in {}):", ssh_dir().display())), B::Pre(key),
+                B::P("Add it to GitHub under Settings > SSH and GPG keys, then test the connection. Remotes must use an SSH address, like git@github.com:owner/repo.git.".into())],
+                vec![btn("copy", "Copy key", St::Pri), btn("github", "Open GitHub settings", St::Norm), btn("test", "Test connection", St::Norm), btn("", "Close", St::Norm)]),
+            None => (vec![B::P(format!("No SSH key found in {}.", ssh_dir().display())),
+                B::P("Create one, then add it to your GitHub account. The key has no passphrase, so anyone who can read your user folder can use it.".into())],
+                vec![btn("create", "Create SSH key", St::Pri), btn("", "Close", St::Norm)]),
+        };
+        self.popup = Some(Popup { title: "SSH key".into(), err: false, body, input: None, btns, kind: PK::Ssh });
     }
     fn cleanup_popup(&mut self, c: CleanupInfo) {
         let list = |v: Vec<String>| if v.is_empty() { B::Weak("none".into()) } else { B::Pre(v.join("\n")) };
@@ -597,6 +819,16 @@ impl App {
                 self.popup = Some(Popup { title: "Are you sure?".into(), err: false, input: None, kind: PK::CleanupSure(k.into()), body: vec![B::P(warn.into())], btns: vec![btn("go", "Yes, clean up", St::Danger), btn("", "Cancel", St::Norm)] });
             }
             (PK::CleanupSure(k), "go") => repo_op(self, "Cleanup", Op::Cleanup(k)),
+            (PK::Login(remote), "go") => self.spawn_prs(remote, true),
+            (PK::Info, "ssh") => self.ssh_popup(),
+            (PK::Ssh, "copy") => { if let Some((_, k)) = public_key() { self.ctx.copy_text(k); self.toast("Copied your public key".into(), false); } self.ssh_popup(); }
+            (PK::Ssh, "github") => { open_in_browser("https://github.com/settings/ssh/new"); self.ssh_popup(); }
+            (PK::Ssh, "create") => match create_key() { Ok(m) => { self.toast(m, false); self.ssh_popup(); } Err(e) => self.popup = Some(info("Could not create SSH key", vec![B::P(e.msg)], true)) },
+            (PK::Ssh, "test") => {
+                self.toast("Testing the connection to GitHub...".into(), false);
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || { let _ = tx.send(Msg::SshTest(test_github())); ctx.request_repaint(); });
+            }
             (PK::Unsaved(a), "save") => if self.save_file() { self.apply(*a) },
             (PK::Unsaved(a), "discard") => { if let Some(e) = self.t.cur.as_mut().and_then(|c| c.edit.as_mut()) { e.buf = e.saved.clone(); } self.apply(*a) }
             _ => {}
@@ -605,14 +837,14 @@ impl App {
 
     fn apply(&mut self, a: Act) {
         // anything that would replace or close the file being edited asks first
-        if self.dirty() && matches!(a, Act::CloseFile | Act::OpenFile(..) | Act::Select(_) | Act::Reveal(_) | Act::SearchStep(_) | Act::EditWorking) {
+        if self.dirty() && matches!(a, Act::CloseFile | Act::OpenFile(..) | Act::Select(_) | Act::Reveal(_) | Act::SearchStep(_) | Act::EditWorking | Act::PrOpen(_) | Act::PrNew(_)) {
             let f = self.t.cur.as_ref().map_or(String::new(), |c| c.file.clone());
             self.popup = Some(Popup { title: "Unsaved changes".into(), err: false, input: None, body: vec![B::P(format!("Save your changes to {f} before leaving it?"))],
                 btns: vec![btn("save", "Save", St::Pri), btn("discard", "Discard changes", St::Danger), btn("", "Cancel", St::Norm)], kind: PK::Unsaved(Box::new(a)) });
             return;
         }
         match a {
-            Act::DiffMode(m) => { self.dmode = m; if let Some(c) = &mut self.t.cur { c.tab = Tab::Diff; c.jump = Some(0); } }
+            Act::DiffMode(m) => { self.dmode = m; if let Some(c) = &mut self.t.cur { c.tab = Tab::Diff; c.jump = Some(0); c.anchor = None; } } // anchor is a row of the old mode
             Act::Blame(on) => { self.blame_on = on; if on { if let Some(c) = &mut self.t.cur { c.tab = Tab::File; } self.spawn_blame(); } }
             Act::Wrap(on) => self.wrap = on,
             Act::History(on) => { self.hist_on = on; self.t.hist = None; if on { if let Some(c) = &self.t.cur { self.spawn_hist(c.file.clone()); } } }
@@ -621,6 +853,27 @@ impl App {
                 self.open_file(f, Src::Unstaged, u, Some(Tab::File));
             },
             Act::Save => { self.save_file(); }
+            Act::PrLoad(rm, sign_in) => self.spawn_prs(rm, sign_in),
+            Act::PrClosed(rm, on) => { self.t.prs.insert(rm.clone(), PrList { closed: on, ..Default::default() }); self.spawn_prs(rm, false); }
+            Act::PrOpen(pr) => {
+                self.t.cur = None;
+                if !matches!(&self.t.page, Page::Pr(p) if p.pr.num == pr.num && p.pr.forge == pr.forge) { self.t.page = Page::Pr(Box::new(PrPage { pr: *pr, loading: true, err: None, files: None, comments: None, checks: None, login: false, checked: Instant::now(), asking: false })); }
+                self.spawn_pr();
+            }
+            Act::PrNew(remote) => {
+                let branch = self.br(); self.t.cur = None; self.t.page = Page::NewPr;
+                if self.t.form.remote == remote && self.t.form.branch == branch { return; } // back to a form already started
+                let has = |b: &str| self.t.snap.refs.iter().any(|x| x.remote.as_deref() == Some(remote.as_str()) && x.short == b);
+                let main = g(&self.t.repo, &["symbolic-ref", "--short", &format!("refs/remotes/{remote}/HEAD")]).ok().and_then(|s| s.trim().strip_prefix(&format!("{remote}/")).map(String::from));
+                let target = main.or_else(|| ["main", "master"].into_iter().find(|b| has(b)).map(String::from)).unwrap_or_default();
+                let title = self.commit_info(&self.t.snap.head.oid).map_or(String::new(), |c| c.0);
+                self.t.form = PrForm { remote, branch, target, title, ..Default::default() };
+            }
+            Act::PrClose => self.t.page = Page::Graph,
+            Act::LineNote(at) => if let Page::Pr(p) = &self.t.page { let to = self.on_line(&at).into_iter().filter_map(|c| c.thread).last(); self.t.note = Some(LineNote { pr: p.pr.clone(), at: Some(at), to, text: String::new() }); },
+            Act::Reply(to) => if let Page::Pr(p) = &self.t.page { self.t.note = Some(LineNote { pr: p.pr.clone(), at: None, to: Some(to), text: String::new() }); },
+            Act::Unreview(url, i) => { if let Some(v) = self.reviews.get_mut(&url) { v.remove(i); if v.is_empty() { self.reviews.remove(&url); } } self.save_reviews(); }
+            Act::Browse(url) => open_in_browser(&url),
             Act::Select(h) => self.select(h),
             Act::OpenFile(f, s, u) => {
                 // a file outside the history being shown (not one of its older paths) gets its own history
@@ -631,7 +884,8 @@ impl App {
                 } }
                 let t = self.t.cur.as_ref().map(|c| c.tab); self.open_file(f, s, u, t)
             }
-            Act::Run(n, op) => { if let Op::Ignore { patterns, .. } = &op { self.last_ignore = patterns.clone(); } self.run(n, op) }
+            Act::Run(n, op) => { if let (Op::PrAct(pr, PrAct::Comment(_) | PrAct::Review(..)), None) = (&op, self.busy) { self.t.sent = Some(pr.clone()); }
+                if let Op::Ignore { patterns, .. } = &op { self.last_ignore = patterns.clone(); } self.run(n, op) }
             Act::Popup(p) => self.popup = Some(p),
             Act::Name(k) => {
                 let (title, text, val, go) = match &k {
@@ -655,10 +909,27 @@ impl App {
             Act::Cleanup => self.spawn_cleanup(),
             Act::CloseFile => self.t.cur = None,
             Act::Tab(t) => { if let Some(c) = &mut self.t.cur { c.tab = t; } }
-            Act::Hunk(n) => if let Some(c) = &self.t.cur {
-                let h = &c.hunks[n]; let patch = format!("{}{}\n{}\n", c.head, h.h, h.lines.join("\n"));
-                let rev = c.src == Src::Staged; self.run("Hunk", Op::ApplyHunk { patch, reverse: rev });
+            Act::Patch { hunk, discard } => if let Some(c) = &self.t.cur {
+                if discard && c.is_new() { return; } // a new file is deleted whole, never line by line
+                let staged = c.src == Src::Staged;
+                let rev = discard || staged; // discard takes the change back out; from the staged diff that means the index and the working copy
+                let pick = |h: usize, r: &VRow| hunk.map_or_else(|| line_key(r).is_some_and(|k| c.picked.contains(&k)), |n| n == h);
+                let Some(patch) = sub_patch(&c.head, &c.hunks, &c.rows, pick, rev) else { return };
+                let op = Op::ApplyHunk { patch, reverse: rev, index: staged || !discard, worktree: discard };
+                if discard {
+                    let what = if hunk.is_some() { "this hunk".to_string() } else { format!("{} selected line(s)", c.picked.len()) };
+                    let both = if staged { " They go from both the staged version and the working copy." } else { "" };
+                    self.popup = Some(confirm("Discard changes?", vec![B::P(format!("Throw away {what} in {}?{both} This can't be undone.", c.file))], "Discard", "Discard", op));
+                } else { self.run(if rev { "Unstage" } else { "Stage" }, op); }
             },
+            Act::Unpick => if let Some(c) = &mut self.t.cur { c.picked.clear(); c.anchor = None; },
+            Act::Pick(i, side, shift) => { let m = self.dmode; if let Some(c) = &mut self.t.cur {
+                let hit = c.with_partners(c.keys_at(m, i, side)); if hit.is_empty() { return; }
+                let on = !hit.iter().all(|k| c.picked.contains(k));
+                let keys = match c.anchor { Some(a) if shift => c.with_partners((a.min(i)..=a.max(i)).flat_map(|j| c.keys_at(m, j, None)).collect()), _ => hit };
+                for k in keys { if on { c.picked.insert(k); } else { c.picked.remove(&k); } }
+                c.anchor = Some(i);
+            } },
             Act::Reload => self.spawn_load(),
             Act::Terminal => { // embedded shell under the history; a second click (or the panel's ✕) closes it
                 if self.term.is_some() { self.term = None; } else { self.term = ui::term::Term::start(&self.t.repo, &self.ctx); if self.term.is_none() { self.toast("Could not start the shell.".into(), true); } }
@@ -671,7 +942,7 @@ impl App {
             Act::ShowAll => { self.t.hidden.clear(); self.spawn_load(); }
             Act::Undo => if self.busy.is_none() { if let Some(p) = self.t.undo.pop() { let now = self.t.pos(); self.t.redo.push(now); self.t.skip_record = true; self.run("Undo", Op::Restore { branch: p.branch, hash: p.hash }); } },
             Act::Redo => if self.busy.is_none() { if let Some(p) = self.t.redo.pop() { let now = self.t.pos(); self.t.undo.push(now); self.t.skip_record = true; self.run("Redo", Op::Restore { branch: p.branch, hash: p.hash }); } },
-            Act::SearchOpen => { self.t.search.open = true; }
+            Act::SearchOpen => { self.t.search.open = true; self.t.page = Page::Graph; }
             Act::SearchClose => { self.t.search.open = false; }
             Act::SearchStep(d) => {
                 self.refresh_search();
@@ -682,8 +953,7 @@ impl App {
             Act::Zoom(z) => { self.settings.zoom = ((self.settings.zoom + z).clamp(0.6, 2.0) * 20.0).round() / 20.0; apply_style(&self.ctx, &self.settings); self.settings.save(); }
             Act::PathMode(b) => self.path_mode = b,
             Act::SortToggle => self.sort_desc = !self.sort_desc,
-            Act::AllFiles(b) => { self.t.all_files = b; self.reload_files(); }
-        }
+            Act::AllFiles(b) => { self.t.all_files = b; self.reload_files(); }        }
     }
 }
 

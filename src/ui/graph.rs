@@ -172,7 +172,7 @@ impl App {
             if name.starts_with("stash@{") { stash = true; continue; }
             if let Some(t) = name.strip_prefix("tag: ") { tags.push(t.to_string()); continue; }
             let rm = self.t.snap.remotes.iter().filter(|rm| name.starts_with(&format!("{rm}/"))).max_by_key(|rm| rm.len());
-            let (short, kind) = match rm { Some(rm) => (name[rm.len() + 1..].to_string(), Some(self.t.snap.rkinds.iter().find(|(n, _)| n == rm).map_or('c', |x| x.1))), None => (name.clone(), None) };
+            let (short, kind) = match rm { Some(rm) => (name[rm.len() + 1..].to_string(), Some(self.t.snap.forges.iter().find(|f| f.remote == *rm).map_or('c', |f| f.kind))), None => (name.clone(), None) };
             if short == "HEAD" { continue; } // origin/HEAD pointer
             let i = groups.iter().position(|g| g.0 == short).unwrap_or_else(|| { groups.push((short.clone(), false, false, vec![])); groups.len() - 1 });
             match kind { None => { groups[i].1 = true; groups[i].2 |= head; } Some(k) => if !groups[i].3.contains(&k) { groups[i].3.push(k); } }

@@ -3,6 +3,7 @@ use super::*;
 mod dialogs;
 mod graph;
 mod left;
+mod prs;
 mod right;
 pub(crate) mod term;
 mod top;
@@ -35,6 +36,7 @@ mod ic {
     pub const CHECK: char = '\u{E182}'; pub const COPY: char = '\u{E1CA}'; pub const BACK: char = '\u{E058}'; pub const DOWN: char = '\u{E136}'; pub const RIGHT: char = '\u{E13A}';
     pub const EDIT: char = '\u{E3B4}'; pub const WARN: char = '\u{E4E0}'; pub const RENAME: char = '\u{E0A0}'; pub const ZOOM_IN: char = '\u{E310}'; pub const ZOOM_OUT: char = '\u{E30E}';
     pub const UP: char = '\u{E13C}'; pub const SPLIT: char = '\u{E870}'; pub const INLINE: char = '\u{E484}'; pub const HUNK: char = '\u{E3D8}'; pub const WRAP: char = '\u{E07E}';
+    pub const PR: char = '\u{E282}'; pub const MERGE: char = '\u{E280}'; pub const CHAT: char = '\u{E17A}'; pub const CLOCK: char = '\u{E19A}';
     pub const BRANCH: char = '\0'; // not in the font: drawn by branch_glyph
 }
 // a git branch mark: trunk, a side branch curving off it, three nodes. Fluent icons have none
@@ -89,12 +91,12 @@ fn pill(p: &egui::Painter, x: f32, ym: f32, text: &str, bg: Color32, fg: Color32
     if b.right() > limit { return None; }
     p.rect_filled(b, 4.0, bg); p.galley(b.min + Vec2::new(6.0, 2.0), g, fg); Some(b.width())
 }
-// where a branch lives: 'l' this PC, 'g' GitHub, 'a' GitLab, anything else a cloud
+// where a branch lives: 'l' this PC, 'g' GitHub, 'a' GitLab, 'f' Forgejo, anything else a cloud
 fn place_icon(p: &egui::Painter, c: Pos2, kind: char, fg: Color32) {
     match kind {
         'l' => { p.text(c, Align2::CENTER_CENTER, ic::PC, icon(12.0), fg); }
-        'g' | 'a' => { // official logos, 64px RGBA baked from assets/*.svg, uploaded once
-            let (key, raw): (&str, &[u8]) = if kind == 'g' { ("logo-github", include_bytes!("../../assets/github.rgba")) } else { ("logo-gitlab", include_bytes!("../../assets/gitlab.rgba")) };
+        'g' | 'a' | 'f' => { // official logos, 64px RGBA baked from assets/*.svg, uploaded once
+            let (key, raw): (&str, &[u8]) = match kind { 'g' => ("logo-github", include_bytes!("../../assets/github.rgba")), 'a' => ("logo-gitlab", include_bytes!("../../assets/gitlab.rgba")), _ => ("logo-forgejo", include_bytes!("../../assets/forgejo.rgba")) };
             let ctx = p.ctx(); let id = egui::Id::unique(key);
             let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
                 let t = ctx.load_texture(key, egui::ColorImage::from_rgba_unmultiplied([64, 64], raw), egui::TextureOptions::LINEAR);
@@ -138,8 +140,8 @@ fn seg(ui: &mut egui::Ui, accent: Color32, items: &[(char, &str, bool)], icons_o
             p.rect_filled(rect, r, if *on { accent.gamma_multiply(0.3) } else if resp.hovered() { HOVER } else { WELL });
             let col = if *on { text } else { dim(text) };
             if icons_only { p.text(rect.center(), Align2::CENTER_CENTER, *g, icon(14.0), col); } else {
-                p.text(Pos2::new(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, *g, icon(12.0), col);
-                p.text(Pos2::new(rect.left() + 27.0, rect.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(T_S), col);
+                p.text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::CENTER_CENTER, *g, icon(12.0), col);
+                p.text(Pos2::new(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(T_S), col);
             }
             if resp.clicked() { hit = Some(i); }
         }
@@ -154,8 +156,9 @@ fn status_icon(letter: char, add: Color32, del: Color32) -> (char, Color32) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll();
+        self.poll(); self.watch_checks();
         let mut acts: Vec<Act> = vec![];
+        let focused = ctx.input(|i| i.focused); if focused && !self.focused && self.busy.is_none() { acts.push(Act::Reload); } self.focused = focused;
         let z = ctx.zoom_factor(); if (z - self.settings.zoom).abs() > 0.001 { self.settings.zoom = z; self.settings.save(); } // keyboard zoom
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) { acts.push(Act::SearchOpen); }
         self.tabs(ui, &mut acts);
@@ -169,9 +172,9 @@ impl eframe::App for App {
         }
         self.term_panel(ui, &mut acts);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.settings.bg)).show(ui, |ui| {
-            if !has_repo { self.welcome(ui, &mut acts); } else if self.t.cur.is_some() { self.viewer(ui, &mut acts); } else { self.graph(ui, &mut acts); }
+            if !has_repo { self.welcome(ui, &mut acts); } else if self.t.cur.is_some() { self.viewer(ui, &mut acts); } else { match self.t.page { Page::Graph => self.graph(ui, &mut acts), Page::Pr(_) => self.pr_page(ui, &mut acts), Page::NewPr => self.pr_form(ui, &mut acts) } }
         });
-        self.progress_ui(&ctx); self.popup_ui(&ctx); self.settings_ui(&ctx); self.toasts_ui(&ctx);
+        self.progress_ui(&ctx); self.line_note_ui(&ctx); self.popup_ui(&ctx); self.settings_ui(&ctx); self.toasts_ui(&ctx);
         for a in acts { self.apply(a); }
         if self.busy.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
     }

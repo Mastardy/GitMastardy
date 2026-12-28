@@ -92,7 +92,7 @@ impl App {
             if !shut { let fh = (total * self.split - 24.0).max(60.0); list_frame.show(ui, |ui| {
                 ui.set_width(ui.available_width()); ui.set_height(fh); egui::ScrollArea::vertical().id_salt("us").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if u.is_empty() { ui.add_space(6.0); ui.label(RichText::new("  No unstaged changes").weak()); } else if self.path_mode { self.entry_list(ui, &u, 'u', acts); } else { self.tree(ui, &u, 'u', acts); }
+                if u.is_empty() { ui.add_space(6.0); ui.label(RichText::new("  No unstaged changes").weak()); } else if self.path_mode { self.entry_list(ui, &u, 'u', &Src::Unstaged, acts); } else { self.tree(ui, &u, 'u', acts); }
             }); }); }
             // draggable divider: how much room unstaged vs staged get
             let (dr, dresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::drag());
@@ -105,7 +105,7 @@ impl App {
             if !shut { let fh = (ui.available_height() - 12.0).max(60.0); list_frame.show(ui, |ui| {
                 ui.set_width(ui.available_width()); ui.set_height(fh); egui::ScrollArea::vertical().id_salt("ss").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if s.is_empty() { ui.add_space(6.0); ui.label(RichText::new("  Stage files to include them in the next commit").weak()); } else if self.path_mode { self.entry_list(ui, &s, 's', acts); } else { self.tree(ui, &s, 's', acts); }
+                if s.is_empty() { ui.add_space(6.0); ui.label(RichText::new("  Stage files to include them in the next commit").weak()); } else if self.path_mode { self.entry_list(ui, &s, 's', &Src::Staged, acts); } else { self.tree(ui, &s, 's', acts); }
             }); }); }
         });
     }
@@ -168,42 +168,36 @@ impl App {
             ui.add_space(8.0);
             egui::Frame::new().fill(WELL).corner_radius(5.0).inner_margin(egui::Margin::same(4)).outer_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
                 ui.set_width(ui.available_width()); ui.spacing_mut().item_spacing.y = 0.0;
-                if self.path_mode { self.flat_list(ui, acts); } else { self.tree(ui, &self.t.files, 'c', acts); }
+                if self.path_mode { self.entry_list(ui, &self.t.files, 'c', &self.sel_src(), acts); } else { self.tree(ui, &self.t.files, 'c', acts); }
             });
         });
     }
 
-    // staged / unstaged files as a flat, sorted list: dim folder, bright file name
-    fn entry_list(&self, ui: &mut egui::Ui, list: &[Entry], kind: char, acts: &mut Vec<Act>) {
+    fn sel_src(&self) -> Src { Src::Commit(self.t.sel.clone().unwrap_or_default()) }
+    // files as a flat, sorted list: dim folder, bright file name
+    pub(super) fn entry_list(&self, ui: &mut egui::Ui, list: &[Entry], kind: char, src: &Src, acts: &mut Vec<Act>) {
         let mut idx: Vec<usize> = (0..list.len()).collect();
         idx.sort_by(|a, b| list[*a].file.to_lowercase().cmp(&list[*b].file.to_lowercase()));
         if self.sort_desc { idx.reverse(); }
-        for i in idx.into_iter().take(2000) { self.file_row(ui, &list[i], kind, true, acts); }
-    }
-    // commit files as a sorted flat list
-    fn flat_list(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let mut idx: Vec<usize> = (0..self.t.files.len()).collect();
-        idx.sort_by(|a, b| self.t.files[*a].file.to_lowercase().cmp(&self.t.files[*b].file.to_lowercase()));
-        if self.sort_desc { idx.reverse(); }
-        for i in idx.into_iter().take(2000) { self.file_row(ui, &self.t.files[i], 'c', true, acts); }
+        for i in idx.into_iter().take(2000) { self.file_row(ui, &list[i], kind, src, true, acts); }
     }
     // one file: status icon, name (folder dimmed when `full`), hover buttons to stage / unstage
-    fn file_row(&self, ui: &mut egui::Ui, e: &Entry, kind: char, full: bool, acts: &mut Vec<Act>) {
+    fn file_row(&self, ui: &mut egui::Ui, e: &Entry, kind: char, src: &Src, full: bool, acts: &mut Vec<Act>) {
         let letter = match kind { 'u' => if e.untracked() { '?' } else { e.code[1] }, _ => e.code[0] };
         let (glyph, color) = status_icon(letter, self.settings.add, self.settings.del);
-        let src = match kind { 'u' => Src::Unstaged, 's' => Src::Staged, _ => Src::Commit(self.t.sel.clone().unwrap_or_default()) };
-        let on = self.t.cur.as_ref().map_or(false, |c| c.file == e.file && c.src == src);
+        let work = matches!(kind, 'u' | 's'); // else a commit's or a pull request's file: nothing to stage
+        let on = self.t.cur.as_ref().map_or(false, |c| c.file == e.file && c.src == *src);
         let (dir, name) = if full { match e.file.rfind('/') { Some(k) => (&e.file[..=k], &e.file[k + 1..]), None => ("", e.file.as_str()) } } else { ("", e.file.trim_end_matches('/').rsplit('/').next().unwrap_or("")) };
         // a row: status icon, name (the folder dimmed, the file name bright), stage / unstage on the right
         let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click()); let r = r.on_hover_cursor(HAND);
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &e.file));
         let btn = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.center().y), Vec2::new(24.0, 22.0));
-        let bresp = (kind != 'c').then(|| ui.interact(btn, ui.make_persistent_id(("fbtn", &e.file, kind)), Sense::click()).on_hover_cursor(HAND));
+        let bresp = work.then(|| ui.interact(btn, ui.make_persistent_id(("fbtn", &e.file, kind)), Sense::click()).on_hover_cursor(HAND));
         let p = ui.painter_at(rect);
         if on { p.rect_filled(rect, 4.0, self.settings.accent.gamma_multiply(0.22)); } else if r.hovered() { p.rect_filled(rect, 4.0, HOVER); }
         p.text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::CENTER_CENTER, glyph, icon(11.0), color);
         // a long path keeps its file name: the folder part is clipped first
-        let end = if kind != 'c' { btn.left() - 4.0 } else { rect.right() - 8.0 };
+        let end = if work { btn.left() - 4.0 } else { rect.right() - 8.0 };
         let fnt = FontId::proportional(T_B); let room = end - rect.left() - 28.0;
         let name_w = p.layout_no_wrap(name.to_string(), fnt.clone(), self.settings.text).size().x;
         let dir = if dir.is_empty() { String::new() } else { fit_mid(&p, dir, (room - name_w).max(24.0), &fnt) };
@@ -223,7 +217,7 @@ impl App {
         let r = r.on_hover_text(&e.file);
         if staged_click { acts.push(if kind == 'u' { Act::Run("Stage", Op::Stage(vec![e.file.clone()])) } else { Act::Run("Unstage", Op::Unstage(vec![e.file.clone()])) }); }
         else if r.clicked() { acts.push(Act::OpenFile(e.file.clone(), src.clone(), e.untracked())); }
-        if kind != 'c' { r.context_menu(|ui| self.entry_menu(ui, &[e], kind, &e.file, false, acts)); }
+        if work { r.context_menu(|ui| self.entry_menu(ui, &[e], kind, &e.file, false, acts)); }
     }
 
     fn tree(&self, ui: &mut egui::Ui, list: &[Entry], kind: char, acts: &mut Vec<Act>) { let root = build_tree(list); self.tree_node(ui, &root, "", kind, list, acts); }
@@ -252,7 +246,8 @@ impl App {
             if !shut { ui.indent(&key, |ui| self.tree_node(ui, d, &path, kind, list, acts)); }
         }
         let mut files = node.files.clone(); files.sort_by(|a, b| list[*a].file.cmp(&list[*b].file)); if self.sort_desc { files.reverse(); }
-        for i in files { self.file_row(ui, &list[i], kind, false, acts); }
+        let src = match kind { 'u' => Src::Unstaged, 's' => Src::Staged, _ => self.sel_src() };
+        for i in files { self.file_row(ui, &list[i], kind, &src, false, acts); }
     }
     // stage / unstage / ignore / discard / delete, for a file or a whole folder
     fn entry_menu(&self, ui: &mut egui::Ui, items: &[&Entry], kind: char, target: &str, is_dir: bool, acts: &mut Vec<Act>) {

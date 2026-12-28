@@ -1,4 +1,5 @@
 // Backend: everything the web version's server.js does, shelling out to git.
+use crate::forge::{self, Forge, Pr, PrAct};
 use std::collections::HashSet;
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -29,7 +30,7 @@ pub struct GErr {
 }
 impl From<String> for GErr { fn from(msg: String) -> Self { GErr { msg, ..Default::default() } } }
 impl From<&str> for GErr { fn from(msg: &str) -> Self { msg.to_string().into() } }
-fn ge(code: &'static str, msg: impl Into<String>) -> GErr { GErr { code, msg: msg.into(), ..Default::default() } }
+pub fn ge(code: &'static str, msg: impl Into<String>) -> GErr { GErr { code, msg: msg.into(), ..Default::default() } }
 pub type R<T = String> = Result<T, GErr>;
 
 // ---------- jobs: progress, cancel, timeout ----------
@@ -49,7 +50,7 @@ fn step_for(args: &[&str]) -> Option<&'static str> { // what to tell the user wh
     Some(match *args.iter().find(|a| !a.starts_with('-'))? {
         "fetch" => "Fetching from the remote", "push" => "Pushing to the remote", "merge" => "Merging", "rebase" => "Rebasing", "cherry-pick" => "Cherry-picking",
         "revert" => "Reverting", "reset" => "Resetting", "stash" => "Stashing", "commit" => "Committing", "switch" => "Switching branch", "gc" => "Compacting the repository",
-        "reflog" => "Clearing old history", "fsck" => "Checking the repository", "clean" | "restore" | "rm" | "add" => "Updating files", "branch" | "tag" => "Updating refs", _ => return None,
+        "credential" => "Looking up your login", "reflog" => "Clearing old history", "fsck" => "Checking the repository", "clean" | "restore" | "rm" | "add" => "Updating files", "branch" | "tag" => "Updating refs", _ => return None,
     })
 }
 // "Receiving objects:  45% (45/100), 1.2 MiB | 2 MiB/s" -> ("Receiving objects", 0.45, "(45/100), ...")
@@ -68,17 +69,65 @@ fn feed(line: &str, job: &Option<Arc<Job>>, acc: &mut String) { // progress line
     }
 }
 
-fn exec(repo: &str, args: &[&str], input: Option<&str>) -> R<(String, String)> {
-    let job = CUR.with(|c| c.borrow().clone());
-    if let Some(j) = &job {
-        if j.cancel.load(Ordering::Relaxed) { return Err(cancelled()); }
-        if let Some(s) = step_for(args) { j.set(|p| { p.step = s.into(); p.pct = None; p.detail.clear(); }); }
-    }
+// ---------- SSH ----------
+// The app has no terminal to answer ssh's questions: BatchMode fails at once instead of waiting for a passphrase or password,
+// accept-new trusts a host's key the first time (as GitHub Desktop does) and still refuses a key that changed later.
+pub const SSH: &str = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new";
+fn talks_to_remote(args: &[&str]) -> bool { matches!(args.iter().find(|a| !a.starts_with('-')), Some(&("fetch" | "push" | "pull" | "ls-remote" | "clone" | "submodule"))) }
+// someone who picked their own ssh (plink, 1Password, a per-repo key) keeps it: our variable would override theirs
+fn user_set_ssh(repo: &str) -> bool {
+    ["GIT_SSH_COMMAND", "GIT_SSH"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        || hidden(&mut Command::new("git")).args(["-C", repo, "config", "--get", "core.sshCommand"]).stdin(Stdio::null()).stderr(Stdio::null()).output().is_ok_and(|o| !o.stdout.trim_ascii().is_empty())
+}
+pub fn ssh_dir() -> std::path::PathBuf { // where ssh itself looks: %USERPROFILE%\.ssh on Windows, ~/.ssh elsewhere
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).or_else(|| std::env::var_os("HOME")).unwrap_or_default();
+    Path::new(&home).join(".ssh")
+}
+// the first public key ssh would try, as (file name, contents)
+pub fn public_key() -> Option<(String, String)> {
+    ["id_ed25519", "id_ecdsa", "id_rsa"].iter().find_map(|n| { let f = format!("{n}.pub"); std::fs::read_to_string(ssh_dir().join(&f)).ok().map(|k| (f, k.trim().to_string())) })
+}
+// no passphrase: the app cannot type one, and a key with one needs ssh-agent running before it works here
+pub fn create_key() -> R {
+    let dir = ssh_dir(); std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let key = dir.join("id_ed25519");
+    if key.exists() { return Err(format!("{} already exists, so I left it alone.", key.display()).into()); }
+    let o = hidden(&mut Command::new("ssh-keygen")).args(["-q", "-t", "ed25519", "-N", "", "-C", "GitMastardy", "-f"]).arg(&key).stdin(Stdio::null()).output()
+        .map_err(|e| format!("Could not run ssh-keygen ({e}). Install OpenSSH, then try again."))?;
+    if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().to_string().into()); }
+    Ok(format!("Created {}.pub", key.display()))
+}
+// Ok(github's greeting) when GitHub accepts this computer's key
+pub fn test_github() -> R {
+    let o = hidden(&mut Command::new("ssh")).args(["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "git@github.com"]).stdin(Stdio::null()).output()
+        .map_err(|e| format!("Could not run ssh ({e}). Install OpenSSH, then try again."))?;
+    let msg = String::from_utf8_lossy(&o.stderr).trim().to_string(); // GitHub answers on stderr and exits 1 even on success
+    if msg.contains("successfully authenticated") { Ok(msg) } else { Err(msg.into()) }
+}
+pub fn open_in_browser(url: &str) {
+    #[cfg(windows)] let mut c = { let mut c = Command::new("rundll32"); c.args(["url.dll,FileProtocolHandler", url]); c };
+    #[cfg(target_os = "macos")] let mut c = { let mut c = Command::new("open"); c.arg(url); c };
+    #[cfg(all(unix, not(target_os = "macos")))] let mut c = { let mut c = Command::new("xdg-open"); c.arg(url); c };
+    let _ = hidden(&mut c).spawn();
+}
+
+pub fn step(s: &str) { if let Some(j) = CUR.with(|c| c.borrow().clone()) { j.set(|p| { p.step = s.into(); p.pct = None; p.detail.clear(); }); } }
+fn exec(repo: &str, args: &[&str], input: Option<&str>) -> R<(String, String)> { exec_env(repo, args, input, &[]) }
+pub fn exec_env(repo: &str, args: &[&str], input: Option<&str>, env: &[(&str, &str)]) -> R<(String, String)> {
+    if let Some(s) = step_for(args) { step(s); }
     let mut c = Command::new("git");
-    hidden(&mut c).arg("-C").arg(repo).args(args).env("GIT_EDITOR", "true").env("GIT_TERMINAL_PROMPT", "0")
-        .stdout(Stdio::piped()).stderr(Stdio::piped())
+    if talks_to_remote(args) && !user_set_ssh(repo) { c.env("GIT_SSH_COMMAND", SSH); }
+    c.arg("-C").arg(repo).args(args).env("GIT_EDITOR", "true").env("GIT_TERMINAL_PROMPT", "0").envs(env.iter().copied());
+    run_proc(c, input)
+}
+// run a program to its end as (stdout, stderr), reporting to and stoppable through the current Job
+pub fn run_proc(mut c: Command, input: Option<&str>) -> R<(String, String)> {
+    let job = CUR.with(|c| c.borrow().clone());
+    if job.as_ref().is_some_and(|j| j.cancel.load(Ordering::Relaxed)) { return Err(cancelled()); }
+    let name = c.get_program().to_string_lossy().into_owned();
+    hidden(&mut c).stdout(Stdio::piped()).stderr(Stdio::piped())
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }); // null stdin: a credential prompt fails instead of hanging
-    let mut ch = c.spawn().map_err(|e| format!("cannot run git: {e}"))?;
+    let mut ch = c.spawn().map_err(|e| format!("cannot run {name}: {e}"))?;
     if let (Some(i), Some(mut si)) = (input, ch.stdin.take()) { let _ = si.write_all(i.as_bytes()); }
     let (mut so, mut se) = (ch.stdout.take().unwrap(), ch.stderr.take().unwrap());
     let out_t = std::thread::spawn(move || { let mut b = Vec::new(); let _ = so.read_to_end(&mut b); b });
@@ -108,13 +157,13 @@ fn exec(repo: &str, args: &[&str], input: Option<&str>) -> R<(String, String)> {
     };
     let out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned(); let err = err_t.join().unwrap_or_default();
     if status.success() { return Ok((out, err)); }
-    let m = if !err.trim().is_empty() { err.trim() } else if !out.trim().is_empty() { out.trim() } else { "git failed" };
+    let m = if !err.trim().is_empty() { err.trim() } else if !out.trim().is_empty() { out.trim() } else { return Err(format!("{name} failed").into()) };
     Err(m.into())
 }
 pub fn g(r: &str, a: &[&str]) -> R { exec(r, a, None).map(|x| x.0) } // stdout, for parsing
 pub fn ga(r: &str, a: &[&str]) -> R { exec(r, a, None).map(|(o, e)| format!("{o}{e}").trim().to_string()) } // for actions: progress is on stderr
 fn gi(r: &str, a: &[&str], input: &str) -> R { exec(r, a, Some(input)).map(|x| x.0) }
-fn ok(r: &str, a: &[&str]) -> bool { exec(r, a, None).is_ok() }
+pub fn ok(r: &str, a: &[&str]) -> bool { exec(r, a, None).is_ok() }
 
 // ---------- data ----------
 #[derive(Clone, Default)]
@@ -139,7 +188,7 @@ pub struct Sub { pub path: String, pub sha: String, pub state: char }
 #[derive(Clone, Default)]
 pub struct Details { pub parents: Vec<String>, pub author: String, pub author_date: String, pub committer: String, pub committer_date: String, pub body: String }
 #[derive(Default)]
-pub struct Snap { pub total: usize, pub subs: Vec<Sub>, pub commits: Vec<Commit>, pub refs: Vec<RefInfo>, pub remotes: Vec<String>, pub rkinds: Vec<(String, char)>, pub stashes: Vec<Stash>, pub status: Vec<Entry>, pub head: Head, pub error: String }
+pub struct Snap { pub total: usize, pub subs: Vec<Sub>, pub commits: Vec<Commit>, pub refs: Vec<RefInfo>, pub remotes: Vec<String>, pub forges: Vec<Forge>, pub stashes: Vec<Stash>, pub status: Vec<Entry>, pub head: Head, pub error: String }
 #[derive(Clone)]
 pub struct CleanupInfo { pub stashes: Vec<Stash>, pub backups: Vec<String>, pub unreachable: usize, pub size_kib: u64 }
 
@@ -163,15 +212,10 @@ impl Snap {
                 commits.insert(pos, Commit { hash: s.hash.clone(), parents: vec![base], author: "stash".into(), date: s.date.clone(), refs: vec![s.rf.clone()], subject: s.msg.clone() });
             }
         }
-        Snap { total, subs, commits, refs: refs.0, remotes, rkinds: remote_kinds(repo), stashes, status, head, error }
+        Snap { total, subs, commits, refs: refs.0, remotes, forges: crate::forge::remotes(repo), stashes, status, head, error }
     }
 }
 
-// which service a remote lives on, from its URL: 'g' GitHub, 'a' GitLab, 'c' anything else
-fn remote_kinds(r: &str) -> Vec<(String, char)> {
-    g(r, &["remote", "-v"]).unwrap_or_default().lines().filter_map(|l| { let (n, u) = l.split_once('\t')?; let u = u.to_lowercase();
-        Some((n.to_string(), if u.contains("github.com") { 'g' } else if u.contains("gitlab") { 'a' } else { 'c' })) }).collect()
-}
 fn remotes_of(r: &str) -> R<Vec<String>> { Ok(g(r, &["remote"])?.lines().filter(|l| !l.is_empty()).map(String::from).collect()) }
 fn log(r: &str, hidden: &[String]) -> R<Vec<Commit>> {
     // branches/remotes/tags (+ HEAD), not --all: --all also draws stash internals. --exclude hides refs the user turned off; it applies to the next selector only
@@ -249,7 +293,9 @@ fn head_of(r: &str) -> Head {
     h
 }
 pub fn commit_files(r: &str, hash: &str) -> Vec<Entry> { // --first-parent: a merge shows what it brought in
-    let out = g(r, &["show", "--format=", "--first-parent", "--name-status", "-z", hash]).unwrap_or_default();
+    name_status(&g(r, &["show", "--format=", "--first-parent", "--name-status", "-z", hash]).unwrap_or_default())
+}
+pub fn name_status(out: &str) -> Vec<Entry> { // git's --name-status -z
     let mut t = out.split('\0').filter(|s| !s.is_empty()); let mut v = vec![];
     while let Some(s) = t.next() {
         let c = s.chars().next().unwrap_or(' '); let mut p = t.next().unwrap_or("");
@@ -269,8 +315,18 @@ pub fn file_text(r: &str, file: &str, hash: Option<&str>) -> String {
     if t.contains('\0') { "[binary file]".into() } else { t }
 }
 // `u` lines of context around each change: 3 for hunks, a huge number for the whole file
+// the name a file had at the start of a "from..to" range, when it was renamed in it
+pub fn renamed_from(r: &str, range: &str, file: &str) -> Option<String> {
+    let out = g(r, &["diff", "-M", "--diff-filter=R", "--name-status", "-z", range]).ok()?; let t: Vec<&str> = out.split('\0').collect();
+    t.chunks_exact(3).find(|x| x[2] == file).map(|x| x[1].to_string()) // status, old, new
+}
+// `hash`: a commit's own changes, or a "from..to" range
 pub fn diff_text(r: &str, file: &str, hash: Option<&str>, staged: bool, untracked: bool, u: u32) -> String {
     let u = format!("-U{u}");
+    if let Some(h) = hash.filter(|h| h.contains("..")) {
+        let old = renamed_from(r, h, file); let mut a = vec!["diff", "-M", &u, h, "--", file]; a.extend(old.as_deref()); // both names, or a renamed file looks all new
+        return g(r, &a).unwrap_or_else(|e| e.msg);
+    }
     if let Some(h) = hash { return g(r, &["show", "--format=", "--first-parent", &u, h, "--", file]).unwrap_or_else(|e| e.msg); }
     if untracked { // git diff shows nothing for untracked files: fake an all-added diff
         let t = file_text(r, file, None);
@@ -324,8 +380,8 @@ pub fn cleanup_info(r: &str) -> CleanupInfo {
 fn is_backup(full: &str) -> bool { // branches made by "Use remote version"
     full.strip_prefix("refs/heads/backup/").map_or(false, |s| s.len() > 15 && s.as_bytes()[s.len() - 15] == b'-' && s[s.len() - 14..].bytes().all(|b| b.is_ascii_digit()))
 }
-fn ref_exists(r: &str, full: &str) -> bool { ok(r, &["show-ref", "--verify", "--quiet", full]) }
-fn ref_name(r: &str, n: &str) -> R {
+pub fn ref_exists(r: &str, full: &str) -> bool { ok(r, &["show-ref", "--verify", "--quiet", full]) }
+pub fn ref_name(r: &str, n: &str) -> R {
     if n.is_empty() || n.starts_with('-') { return Err("bad branch name".into()); }
     if !ok(r, &["check-ref-format", "--branch", n]) { return Err(format!("invalid branch name: {n}").into()); }
     Ok(n.to_string())
@@ -334,8 +390,8 @@ fn resolve_ref(r: &str, rf: &str) -> R { // any branch/tag/commit, never somethi
     if rf.is_empty() || rf.starts_with('-') { return Err("bad ref".into()); }
     g(r, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{rf}^{{commit}}")]).map(|s| s.trim().to_string()).map_err(|_| format!("unknown ref {rf}").into())
 }
-fn upstream(r: &str) -> Option<String> { g(r, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).ok().map(|s| s.trim().to_string()) }
-fn split_remote(r: &str, name: &str) -> R<(String, String)> { // "origin/feat/x" -> ("origin", "feat/x")
+pub fn upstream(r: &str) -> Option<String> { g(r, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).ok().map(|s| s.trim().to_string()) }
+pub fn split_remote(r: &str, name: &str) -> R<(String, String)> { // "origin/feat/x" -> ("origin", "feat/x")
     let rm = remotes_of(r)?.into_iter().filter(|x| name.starts_with(&format!("{x}/"))).max_by_key(|x| x.len());
     match rm { Some(rm) if ref_exists(r, &format!("refs/remotes/{name}")) => { let b = name[rm.len() + 1..].to_string(); Ok((rm, b)) } _ => Err(format!("unknown remote branch {name}").into()) }
 }
@@ -370,7 +426,7 @@ fn need(v: &[String]) -> R<()> { if v.is_empty() { Err("files required".into()) 
 // ---------- writes ----------
 #[derive(Clone)]
 pub enum Op {
-    Stage(Vec<String>), Unstage(Vec<String>), Commit(String), ApplyHunk { patch: String, reverse: bool },
+    Stage(Vec<String>), Unstage(Vec<String>), Commit(String), ApplyHunk { patch: String, reverse: bool, index: bool, worktree: bool }, // which of the index and the working copy the patch goes to
     Discard { files: Vec<String>, staged: bool }, Delete(Vec<String>),
     Branch { name: String, from: Option<String> }, Checkout { name: String, remote: bool }, CheckoutCommit(String),
     Push { branch: Option<String>, force: bool }, Pull(String), Abort, Continue, Fetch(Option<String>),
@@ -378,17 +434,22 @@ pub enum Op {
     DeleteRemoteBranch(String), DeleteTag(String), PushTag(String), Stash, Pop, StashApply { i: usize, pop: bool }, StashDrop(usize),
     Ignore { patterns: Vec<String>, untrack: bool }, Cleanup(String), CherryPick(String), Revert(String), Reset { hash: String, mode: String }, Tag { name: String, hash: String },
     Restore { branch: Option<String>, hash: String }, SubmoduleUpdate, Amend(String),
+    PrCheckout(Pr), PrAct(Pr, PrAct), PrCreate { forge: Forge, target: String, title: String, body: String, draft: bool },
 }
 
 impl Op {
-    pub fn is_net(&self) -> bool { matches!(self, Op::Pull(_) | Op::Push { .. } | Op::Fetch(_) | Op::DeleteRemoteBranch(_) | Op::PushTag(_) | Op::SubmoduleUpdate) }
+    pub fn is_net(&self) -> bool { matches!(self, Op::Pull(_) | Op::Push { .. } | Op::Fetch(_) | Op::DeleteRemoteBranch(_) | Op::PushTag(_) | Op::SubmoduleUpdate | Op::PrCheckout(_) | Op::PrAct(..) | Op::PrCreate { .. }) }
     pub fn exec(&self, r: &str) -> R {
         match self {
             Op::Stage(f) => { need(f)?; let mut a = vec!["add", "--"]; a.extend(sv(f)); ga(r, &a) }
             Op::Unstage(f) => { need(f)?; let mut a = vec!["restore", "--staged", "--"]; a.extend(sv(f)); ga(r, &a) } // fails in a repo with zero commits
             Op::Commit(m) => { if m.trim().is_empty() { return Err("empty commit message".into()); } ga(r, &["commit", "-m", m]) }
             Op::Amend(m) => { if m.trim().is_empty() { return Err("empty commit message".into()); } ga(r, &["commit", "--amend", "-m", m]) }
-            Op::ApplyHunk { patch, reverse } => { let mut a = vec!["apply", "--cached", "--recount"]; if *reverse { a.push("-R"); } a.push("-"); gi(r, &a, patch) }
+            Op::ApplyHunk { patch, reverse, index, worktree } => {
+                let run = |cached: bool, check: bool| { let mut a = vec!["apply", "--recount"]; if cached { a.push("--cached"); } if check { a.push("--check"); } if *reverse { a.push("-R"); } a.push("-"); gi(r, &a, patch) };
+                if *index && *worktree { run(true, true)?; } // both: make sure the index will take it before the working copy changes
+                let mut out = String::new(); if *worktree { out = run(false, false)?; } if *index { out = run(true, false)?; } Ok(out)
+            }
             Op::Discard { files, staged } => {
                 need(files)?; let want: HashSet<&String> = files.iter().collect();
                 let (mut clean, mut wt, mut rm, mut head) = (vec![], vec![], vec![], vec![]);
@@ -500,13 +561,16 @@ impl Op {
                 if g(r, &["rev-parse", "HEAD"])?.trim() != hash { ga(r, &["reset", "--keep", &resolve_ref(r, hash)?])?; }
                 Ok("Restored".into())
             }
+            Op::PrCheckout(pr) => forge::checkout(r, pr),
+            Op::PrAct(pr, a) => forge::act(r, pr, a),
+            Op::PrCreate { forge: f, target, title, body, draft } => forge::create(r, f, target, title, body, *draft),
             Op::SubmoduleUpdate => ga(r, &["submodule", "update", "--init", "--recursive", "--progress"]),
             Op::Tag { name, hash } => { let n = ref_name(r, name)?; ga(r, &["tag", &n, &resolve_ref(r, hash)?]).map(|o| if o.is_empty() { format!("tag {n} created") } else { o }) }
         }
     }
 }
 
-fn push(r: &str, branch: Option<&str>, force: bool) -> R {
+pub fn push(r: &str, branch: Option<&str>, force: bool) -> R {
     let fl: Vec<&str> = if force { vec!["--force-with-lease"] } else { vec![] };
     let cur = g(r, &["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default().trim().to_string();
     let other = match branch { Some(b) if b != cur => Some(ref_name(r, b)?), _ => None };
@@ -600,15 +664,15 @@ fn ignore(r: &str, pats: &[String], untrack: bool) -> R {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    fn tmp(name: &str) -> String { let p = std::env::temp_dir().join(format!("gm-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&p); std::fs::create_dir_all(&p).unwrap(); p.to_string_lossy().into_owned() }
-    fn init(dir: &str) { ga(dir, &["init", "-q", "-b", "main"]).unwrap(); cfg(dir); }
-    fn cfg(dir: &str) { for (k, v) in [("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")] { ga(dir, &["config", k, v]).unwrap(); } }
+    pub fn tmp(name: &str) -> String { let p = std::env::temp_dir().join(format!("gm-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&p); std::fs::create_dir_all(&p).unwrap(); p.to_string_lossy().into_owned() }
+    pub fn init(dir: &str) { ga(dir, &["init", "-q", "-b", "main"]).unwrap(); cfg(dir); }
+    pub fn cfg(dir: &str) { for (k, v) in [("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")] { ga(dir, &["config", k, v]).unwrap(); } }
     fn w(r: &str, f: &str, c: &str) { std::fs::write(Path::new(r).join(f), c).unwrap(); }
-    fn commit(r: &str, f: &str, c: &str, m: &str) { w(r, f, c); Op::Stage(vec![f.into()]).exec(r).unwrap(); Op::Commit(m.into()).exec(r).unwrap(); }
+    pub fn commit(r: &str, f: &str, c: &str, m: &str) { w(r, f, c); Op::Stage(vec![f.into()]).exec(r).unwrap(); Op::Commit(m.into()).exec(r).unwrap(); }
     fn code(e: R) -> &'static str { match e { Err(e) => e.code, Ok(o) => panic!("expected an error, got: {o}") } }
-    fn head(r: &str) -> String { g(r, &["rev-parse", "HEAD"]).unwrap().trim().to_string() }
+    pub fn head(r: &str) -> String { g(r, &["rev-parse", "HEAD"]).unwrap().trim().to_string() }
     fn read(r: &str, f: &str) -> String { std::fs::read_to_string(Path::new(r).join(f)).unwrap().replace("\r\n", "\n") }
 
     #[test]
@@ -635,6 +699,14 @@ mod tests {
         assert!(Snap::load(r, &[]).subs.is_empty());
     }
 
+    #[test]
+    fn ssh_command_only_when_ours() {
+        assert!(talks_to_remote(&["fetch", "--all"]) && talks_to_remote(&["push", "--progress", "origin"]) && talks_to_remote(&["submodule", "update"]));
+        assert!(!talks_to_remote(&["status"]) && !talks_to_remote(&["-c", "alias.slow=!sleep 20", "slow"]));
+        let d = tmp("ssh"); let r = d.as_str(); init(r);
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() { assert!(!user_set_ssh(r) || ok(r, &["config", "--get", "core.sshCommand"])); }
+        ga(r, &["config", "core.sshCommand", "ssh -i mykey"]).unwrap(); assert!(user_set_ssh(r), "a repo's own sshCommand must win");
+    }
     #[test]
     fn progress_lines() {
         assert_eq!(parse_progress("Receiving objects:  45% (45/100), 1.2 MiB | 2.0 MiB/s"), Some(("Receiving objects".into(), 0.45, "(45/100), 1.2 MiB | 2.0 MiB/s".into())));
@@ -694,9 +766,9 @@ mod tests {
         // blame: the committed line is "one", the new one is not committed yet; history lists the one commit
         let b = blame(r, "a.txt", None); assert_eq!(b.len(), 2); assert_eq!(b[0].summary, "one"); assert_eq!(b[0].file, "a.txt"); assert!(b[1].hash.bytes().all(|c| c == b'0'));
         let h = file_history(r, "a.txt"); assert_eq!(h.len(), 1); assert_eq!(h[0].0.subject, "one"); assert_eq!(h[0].1, "a.txt");
-        Op::ApplyHunk { patch: diff, reverse: false }.exec(r).unwrap(); assert!(Snap::load(r, &[]).status.iter().any(|e| e.file == "a.txt" && e.staged()));
+        Op::ApplyHunk { patch: diff, reverse: false, index: true, worktree: false }.exec(r).unwrap(); assert!(Snap::load(r, &[]).status.iter().any(|e| e.file == "a.txt" && e.staged()));
         let sd = diff_text(r, "a.txt", None, true, false, 3);
-        Op::ApplyHunk { patch: sd, reverse: true }.exec(r).unwrap(); assert!(Snap::load(r, &[]).status.iter().all(|e| !e.staged()));
+        Op::ApplyHunk { patch: sd, reverse: true, index: true, worktree: false }.exec(r).unwrap(); assert!(Snap::load(r, &[]).status.iter().all(|e| !e.staged()));
         Op::Discard { files: vec!["a.txt".into()], staged: false }.exec(r).unwrap();
         // revert / reset
         Op::Revert(two.clone()).exec(r).unwrap(); assert!(!Path::new(r).join("b.txt").exists());

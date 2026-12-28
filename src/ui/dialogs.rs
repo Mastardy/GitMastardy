@@ -78,7 +78,7 @@ impl App {
     }
     pub(super) fn settings_ui(&mut self, ctx: &egui::Context) {
         if !self.show_settings { return; }
-        let mut s = self.settings.clone(); let mut open = true;
+        let (mut s, mut open, mut ssh) = (self.settings.clone(), true, false);
         egui::Window::new("Customize").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             for (label, c) in [("Background", &mut s.bg), ("Panels", &mut s.panel), ("Accent", &mut s.accent), ("Text", &mut s.text), ("Added lines", &mut s.add), ("Deleted lines", &mut s.del)] {
                 ui.horizontal(|ui| { ui.color_edit_button_srgba(c); ui.label(label); });
@@ -86,8 +86,11 @@ impl App {
             ui.add(egui::Slider::new(&mut s.row, 20.0..=44.0).text("Row height"));
             ui.add(egui::Slider::new(&mut s.font, 10.0..=18.0).text("Font size"));
             if ui.button("Reset").clicked() { s = Settings::default(); }
+            ui.separator();
+            ssh = ui.button("SSH key...").on_hover_text("See or create the key this computer uses for SSH remotes like git@github.com").clicked();
         });
         self.show_settings = open;
+        if ssh { self.ssh_popup(); }
         if s != self.settings { apply_style(ctx, &s); s.save(); self.settings = s; }
     }
     #[allow(deprecated)]

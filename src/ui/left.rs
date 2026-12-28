@@ -1,25 +1,27 @@
-// Left sidebar: collapsible LOCAL / REMOTE / STASHES / TAGS / SUBMODULES sections.
+// Left sidebar: collapsible LOCAL / REMOTE / PULL REQUESTS / STASHES / TAGS / SUBMODULES sections.
 use super::*;
 
 const SEC_H: f32 = 32.0;
 const ROW_H: f32 = 26.0;
 
 // a plain clickable sidebar row: icon, label, hover fill
-fn side_row(ui: &mut egui::Ui, indent: f32, g: char, label: &str, count: Option<String>, accent: Color32, on: bool) -> egui::Response {
+pub(super) fn side_row(ui: &mut egui::Ui, indent: f32, g: char, label: &str, count: Option<String>, accent: Color32, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click()); let resp = resp.on_hover_cursor(HAND);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let p = ui.painter_at(rect);
     if on { p.rect_filled(rect, 0.0, accent.gamma_multiply(0.22)); } else if resp.hovered() { p.rect_filled(rect, 0.0, HOVER); }
     let (cy, c) = (rect.center().y, ui.visuals().text_color());
     draw_icon(&p, Pos2::new(rect.left() + 22.0 + indent, cy), g, 12.0, dim(c));
-    p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(rect.right() - 34.0, rect.bottom()))).text(Pos2::new(rect.left() + 36.0 + indent, cy), Align2::LEFT_CENTER, label, FontId::proportional(T_B), c);
+    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), FontId::proportional(T_B), c);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 36.0 - indent - if count.is_some() { 34.0 } else { 12.0 });
+    let text = p.layout_job(job); p.galley(Pos2::new(rect.left() + 36.0 + indent, cy - text.size().y / 2.0), text, c);
     if let Some(n) = count { p.text(Pos2::new(rect.right() - 12.0, cy), Align2::RIGHT_CENTER, n, FontId::proportional(T_S), dim(c)); }
     resp
 }
 
 impl App {
     // section heading: chevron, name, count. No band: the hairline above is the only separation
-    fn sec_head(&self, ui: &mut egui::Ui, key: &str, count: String, acts: &mut Vec<Act>) -> bool {
+    pub(super) fn sec_head(&self, ui: &mut egui::Ui, key: &str, count: String, acts: &mut Vec<Act>) -> bool {
         let open = self.open_secs.contains(key);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SEC_H), Sense::click()); let resp = resp.on_hover_cursor(HAND);
         let name = cap(&key.to_lowercase());
@@ -50,7 +52,7 @@ impl App {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.t.filter).hint_text("Filter branches").margin(egui::Margin { left: 28, right: 8, top: 5, bottom: 5 }).desired_width(ui.available_width() - 8.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.t.filter).hint_text("Filter branches and pull requests").margin(egui::Margin { left: 28, right: 8, top: 5, bottom: 5 }).desired_width(ui.available_width() - 8.0));
             ui.painter().text(Pos2::new(r.rect.left() + 15.0, r.rect.center().y), Align2::CENTER_CENTER, ic::SEARCH, icon(11.0), dim(text));
         });
         ui.add_space(8.0);
@@ -83,6 +85,7 @@ impl App {
                     }
                 }
             }
+            self.pr_section(ui, &f, acts);
             // STASHES
             if !self.t.snap.stashes.is_empty() && self.sec_head(ui, "STASHES", self.t.snap.stashes.len().to_string(), acts) {
                 for s in &self.t.snap.stashes {

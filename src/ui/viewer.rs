@@ -6,6 +6,43 @@ const MAP_W: f32 = 14.0; // change map strip at the right edge
 const NUM_W: f32 = 58.0; // line-number gutter in File view
 const SAVE: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
 
+// a changed line (or one side of a split row) that a click picks for a line-level stage/discard, shift-click a range
+// `key`: the line can be picked (None: it only gets the menu); a picked line shows a ticked box in the gutter, unpicked ones show none
+fn pick_cell(ui: &egui::Ui, p: &egui::Painter, rect: Rect, i: usize, side: Option<usize>, key: Option<&(char, String)>, c: &Cur, pal: &Pal, acts: &mut Vec<Act>) -> egui::Response {
+    let r = ui.interact(rect, ui.scope_id().with(("pick", i, side)), Sense::click());
+    let Some(key) = key else { return r };
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if r.clicked() { acts.push(Act::Pick(i, side, ui.input(|x| x.modifiers.shift))); }
+    if c.picked.contains(key) {
+        let b = Rect::from_min_size(Pos2::new(rect.left() + 3.0, rect.top() + (pal.rh - 11.0) / 2.0), Vec2::splat(11.0));
+        p.rect_filled(b, 2.0, pal.acc);
+        p.line_segment([Pos2::new(b.left() + 2.5, b.center().y), Pos2::new(b.left() + 4.5, b.bottom() - 3.0)], Stroke::new(1.5, INK));
+        p.line_segment([Pos2::new(b.left() + 4.5, b.bottom() - 3.0), Pos2::new(b.right() - 2.5, b.top() + 3.0)], Stroke::new(1.5, INK));
+    }
+    r
+}
+// right-click on a changed line or a hunk header: act on the picked lines, the hunk under the pointer, or (new file) the whole file
+fn diff_menu(ui: &mut egui::Ui, c: &Cur, hunk: Option<usize>, acts: &mut Vec<Act>) {
+    let (n, new) = (c.picked.len(), c.is_new()); let s = if n == 1 { "" } else { "s" };
+    let verb = if c.src == Src::Staged { "Unstage" } else { "Stage" };
+    if n > 0 {
+        if menu_item(ui, format!("{verb} {n} selected line{s}"), true, false) { acts.push(Act::Patch { hunk: None, discard: false }); }
+        if !new && menu_item(ui, format!("Discard {n} selected line{s}..."), true, true) { acts.push(Act::Patch { hunk: None, discard: true }); }
+        ui.separator();
+    }
+    if let Some(h) = hunk.filter(|_| !c.untracked) {
+        if menu_item(ui, format!("{verb} hunk"), true, false) { acts.push(Act::Patch { hunk: Some(h), discard: false }); }
+        if !new && menu_item(ui, "Discard hunk...", true, true) { acts.push(Act::Patch { hunk: Some(h), discard: true }); }
+    }
+    if n > 0 && menu_item(ui, "Clear selection", true, false) { acts.push(Act::Unpick); }
+    if new {
+        ui.separator();
+        if menu_item(ui, "Delete file...", true, true) {
+            let body = vec![B::P(format!("Delete {} from disk{}? This can't be undone.", c.file, if c.untracked { "" } else { " and from the staged changes" }))];
+            acts.push(Act::Popup(confirm("Delete file?", body, "Delete", "Delete", Op::Discard { files: vec![c.file.clone()], staged: true })));
+        }
+    }
+}
 // tiny per-line highlighter (no language server needed). shortcut: block comments spanning lines are not tracked, upgrade to syntect if that matters
 fn hl_into(job: &mut egui::text::LayoutJob, line: &str, hash: bool, font: &FontId, base: Color32) {
     let mut put = |s: &str, c: Color32| if !s.is_empty() { job.append(s, 0.0, egui::TextFormat::simple(font.clone(), c)); };
@@ -45,6 +82,16 @@ fn is_change(k: char) -> bool { matches!(k, '+' | '-' | 'm') }
 fn change_bg(p: &egui::Painter, rect: Rect, k: char, pal: &Pal) {
     let Some(c) = kind_col(k, pal) else { return };
     p.rect_filled(rect, 0.0, c.gamma_multiply(0.12)); p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, c);
+}
+// a stronger fill behind the chars [s, e) of `t` that changed, laid out as `code` lays them out (tabs 4 wide, wrapping every `cols`)
+fn span_bg(p: &egui::Painter, x: f32, top: f32, t: &str, (s, e): (usize, usize), col: Color32, g: &Geo) {
+    let mut c = 0;
+    for (i, ch) in t.chars().enumerate() {
+        let w = if ch == '\t' { 4 } else { 1 };
+        if i >= s && i < e { let (row, cx) = if g.cols == usize::MAX { (0, c) } else { (c / g.cols, c % g.cols) };
+            p.rect_filled(Rect::from_min_size(Pos2::new(x + cx as f32 * g.cw, top + (g.rh - g.lh) / 2.0 + row as f32 * g.lh), Vec2::new(w as f32 * g.cw, g.lh)), 0.0, col); }
+        c += w;
+    }
 }
 // one code line at the top of its row, wrapped every `cols` characters (tabs shown as 4 spaces, so the count matches `wraps`)
 fn code(p: &egui::Painter, x: f32, top: f32, t: &str, base: Color32, pal: &Pal, g: &Geo) {
@@ -106,6 +153,23 @@ fn change_map(ui: &egui::Ui, rect: Rect, kinds: &[char], view: (f32, f32), pal: 
     if r.clicked() || r.dragged() { r.interact_pointer_pos().map(|pp| (((pp.y - rect.top()) / rect.height()).clamp(0.0, 1.0) * (n - 1.0)) as usize) } else { None }
 }
 
+// a pull request's file: which lines can get a comment, and the comments already on them
+struct Notes<'a> { from: &'a str, file: &'a str, lines: HashSet<(char, String)>, by: HashMap<&'a (char, String), Vec<&'a Comment>> }
+// a line by the number a comment on it is kept under: the new one, or the old one if it was removed
+fn note_key(r: &VRow) -> Option<(char, String)> { line_key(r).or_else(|| match r { VRow::Line { k: ' ', b, .. } => Some(('+', b.clone())), _ => None }) }
+fn note_cell(ui: &egui::Ui, p: &egui::Painter, rect: Rect, id: (usize, usize), row: &VRow, n: &Notes, pal: &Pal, acts: &mut Vec<Act>) {
+    let (Some(key), VRow::Line { a, b, .. }) = (note_key(row), row) else { return };
+    let mut there: Vec<&Comment> = n.by.get(&key).into_iter().flatten().copied().collect();
+    if key.0 == '+' && !a.is_empty() { there.extend(n.by.get(&('-', a.clone())).into_iter().flatten()); } // an unchanged line can be commented on from the old side
+    let can = n.lines.contains(&key); if !can && there.is_empty() { return; }
+    let r = ui.interact(rect, ui.scope_id().with(("note", id)), if can { Sense::click() } else { Sense::hover() });
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, format!("Comment on line {}", key.1)));
+    if !there.is_empty() || r.hovered() || r.has_focus() { p.text(Pos2::new(rect.left() + 10.0, rect.top() + pal.rh / 2.0), Align2::CENTER_CENTER, ic::CHAT, icon(13.0), if there.is_empty() { pal.gutter } else { pal.acc }); }
+    let r = if can { r.on_hover_cursor(HAND) } else { r };
+    let r = if there.is_empty() { r } else { r.on_hover_text(there.iter().map(|c| format!("{}: {}", c.author, c.body.trim())).collect::<Vec<_>>().join("\n\n")) };
+    if r.clicked() { acts.push(Act::LineNote(LineAt { from: n.from.into(), file: n.file.into(), old: a.parse().ok(), new: b.parse().ok() })); }
+}
+
 impl App {
     // ----- center: file viewer (diff / whole file, blame, history, editing) -----
     pub(super) fn viewer(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
@@ -118,14 +182,14 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            if icon_btn(ui, ic::BACK, "Back to the graph", true) { acts.push(Act::CloseFile); }
+            if icon_btn(ui, ic::BACK, "Back", true) { acts.push(Act::CloseFile); }
             let (dir, name) = match c.file.rfind('/') { Some(k) => (&c.file[..=k], &c.file[k + 1..]), None => ("", c.file.as_str()) };
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.label(RichText::new(dir).color(dim(text)));
             ui.label(RichText::new(name).font(strong(T_B)));
             if dirty { ui.label(RichText::new("  (unsaved)").size(T_S).color(accent)); }
             ui.spacing_mut().item_spacing.x = 8.0;
-            match &c.src { Src::Commit(h) => { ui.add_space(8.0); ui.label(RichText::new(&h[..h.len().min(7)]).monospace().color(accent)); }
+            match &c.src { Src::Commit(h) | Src::Pr(_, h) => { ui.add_space(8.0); ui.label(RichText::new(&h[..h.len().min(7)]).monospace().color(accent)); }
                 Src::Staged => { ui.add_space(8.0); ui.label(RichText::new("staged").size(T_S).weak()); } _ => {} }
         });
         ui.add_space(4.0);
@@ -176,6 +240,7 @@ impl App {
         let geo = Geo { rh: lh + 7.0, lh, cw, cols: usize::MAX };
         let rh = geo.rh;
         let (dmode, blame_on, wrap) = (self.dmode, self.blame_on, self.wrap);
+        let on_lines = if matches!(c.src, Src::Pr(..)) { self.line_comments() } else { vec![] };
         let t = &mut self.t; let Some(c) = t.cur.as_mut() else { return };
         let pal = Pal { font: font.clone(), add: self.settings.add, del: self.settings.del, acc: accent, gutter: dim(text).gamma_multiply(0.7), text, rh,
             hash: matches!(c.file.rsplit('.').next(), Some("py" | "sh" | "yml" | "yaml" | "toml" | "rb" | "mk" | "conf")) };
@@ -268,7 +333,13 @@ impl App {
             if let Some(s) = hit { c.jump = Some(s.saturating_sub(2)); c.at = Some(s); }
         }
         let jumped = c.jump.take();
-        let can_hunk = matches!(c.src, Src::Unstaged | Src::Staged) && !c.untracked;
+        let menu = matches!(c.src, Src::Unstaged | Src::Staged); let can_hunk = menu && !c.untracked; // untracked: no line picking, the menu only deletes
+        // the servers only take comments on lines shown in the diff, and only on the version the page is at
+        let notes = match (&c.src, &t.page) { (Src::Pr(from, head), Page::Pr(p)) if p.pr.head == *head => {
+            let mut by: HashMap<&(char, String), Vec<&Comment>> = HashMap::new();
+            for cm in &on_lines { if let Some((f, l)) = &cm.on && *f == c.file { by.entry(l).or_default().push(cm); } }
+            Some(Notes { from, file: &c.file, lines: c.rows.iter().filter_map(note_key).collect(), by })
+        } _ => None };
         let out = ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
             let mut sa = if dmode == DMode::Split || wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() }.id_salt(("diff", dmode as u8)).auto_shrink([false, false]);
             if let Some(j) = jumped { sa = sa.vertical_scroll_offset(tp[j.min(tp.len() - 1)]); }
@@ -281,8 +352,13 @@ impl App {
                         let p = ui.painter_at(sr);
                         let Some(VRow::Line { a, b, k, t }) = idx.map(|j| &c.full[j]) else { p.rect_filled(sr, 0.0, Color32::from_black_alpha(45)); continue };
                         change_bg(&p, sr, if l == r { ' ' } else { *k }, &pal);
+                        if menu && l != r { let key = line_key(&c.full[idx.unwrap_or(0)]);
+                            pick_cell(ui, &p, sr, i, Some(side), key.as_ref().filter(|_| can_hunk), c, &pal, acts).context_menu(|ui| diff_menu(ui, c, key.as_ref().and_then(|k| c.hunk_of(k)), acts)); }
+                        if let Some(n) = notes.as_ref().filter(|_| side == 1 || l != r) { note_cell(ui, &p, sr, (i, side), &c.full[idx.unwrap_or(0)], n, &pal, acts); }
                         p.text(Pos2::new(sr.left() + 44.0, sr.top() + rh / 2.0), Align2::RIGHT_CENTER, if side == 0 { a } else { b }, font.clone(), pal.gutter);
-                        code(&p, sr.left() + 54.0, sr.top(), t, text, &pal, if side == 0 { &g } else { &gr });
+                        let gs = if side == 0 { &g } else { &gr };
+                        if let (Some(sp), Some(col)) = (line_key(&c.full[idx.unwrap_or(0)]).and_then(|k| c.spans.get(&k)), kind_col(*k, &pal)) { span_bg(&p, sr.left() + 54.0, sr.top(), t, *sp, col.gamma_multiply(0.35), gs); }
+                        code(&p, sr.left() + 54.0, sr.top(), t, text, &pal, gs);
                     }
                 })
             } else {
@@ -291,19 +367,20 @@ impl App {
                 show_rows_var(ui, sa, &tp, width, |ui, i, rect| match &rows[i] {
                     VRow::Hunk(n) => {
                         ui.painter().rect_filled(rect, 0.0, WELL);
-                        let mut x = rect.left() + 12.0;
+                        let x = rect.left() + 12.0;
                         ui.painter().text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, &c.hunks[*n].h, font.clone(), dim(text));
-                        x += c.hunks[*n].h.chars().count() as f32 * cw + 16.0;
-                        if can_hunk {
-                            let label = if c.src == Src::Staged { "Unstage hunk" } else { "Stage hunk" };
-                            if ui.put(Rect::from_min_size(Pos2::new(x, rect.top() + 2.0), Vec2::new(96.0, rh - 4.0)), egui::Button::new(RichText::new(label).size(T_S)).small()).clicked() { acts.push(Act::Hunk(*n)); }
-                        }
+                        if menu { ui.interact(rect, ui.scope_id().with(("hunk", *n)), Sense::click()).context_menu(|ui| diff_menu(ui, c, Some(*n), acts)); }
                     }
                     VRow::Line { a, b, k, t } => {
                         let p = ui.painter(); change_bg(p, rect, *k, &pal);
+                        if menu && let Some(key) = line_key(&rows[i]) {
+                            pick_cell(ui, p, rect, i, None, Some(&key).filter(|_| can_hunk), c, &pal, acts).context_menu(|ui| diff_menu(ui, c, c.hunk_of(&key), acts));
+                        }
+                        if let Some(n) = &notes { note_cell(ui, p, rect, (i, 0), &rows[i], n, &pal, acts); }
                         let ny = rect.top() + rh / 2.0;
                         p.text(Pos2::new(rect.left() + 44.0, ny), Align2::RIGHT_CENTER, a, font.clone(), pal.gutter);
                         p.text(Pos2::new(rect.left() + 88.0, ny), Align2::RIGHT_CENTER, b, font.clone(), pal.gutter);
+                        if let (Some(sp), Some(col)) = (line_key(&rows[i]).and_then(|k| c.spans.get(&k)), kind_col(*k, &pal)) { span_bg(p, rect.left() + 98.0, rect.top(), t, *sp, col.gamma_multiply(0.35), &g); }
                         code(p, rect.left() + 98.0, rect.top(), t, if *k == '\\' { pal.gutter } else { text }, &pal, &g);
                     }
                 })
@@ -338,7 +415,7 @@ impl App {
     fn hist_panel(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let Some(c) = &self.t.cur else { return };
         let text = ui.visuals().text_color(); let accent = self.settings.accent;
-        let cur = if let Src::Commit(h) = &c.src { h.as_str() } else { "" };
+        let cur = c.src.rev().unwrap_or("");
         egui::Panel::left("file_history").frame(egui::Frame::new().fill(self.settings.panel)).resizable(true).default_size(300.0).min_size(220.0).max_size(520.0).show(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new("File history").font(disp(T_B))); });
